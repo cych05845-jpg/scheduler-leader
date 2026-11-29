@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-11-27-v61 (開啟時提醒雲端班表較新(含事務員抽籤寫入);可加入 2027 國定假日) -->
+<!-- VERSION: 2026-11-29-v62 (存檔/公告/自動同步前,自動檢查並補回被舊畫面蓋掉的已核准換班) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -4359,6 +4359,7 @@ async function saveScheduleToCloud(month, silent, opts) {
   // opts.mirrorToPublished:已公告的月份,存檔要不要同時更新公告資料(預設要)。
   //   公告函式自己呼叫時會傳 false(它剛剛才寫過 data,不用再寫一次)。
   const mirror = !opts || opts.mirrorToPublished !== false;
+  if (!silent) { try { await guardLostSwaps(month, true); } catch (e) {} }   // 🛡 已核准的換班被舊畫面蓋掉 → 先補回
   const token = getAuthToken();
   if (!token) {
     if (!silent) alert('未登入');
@@ -7371,6 +7372,86 @@ function openSwapReport() {
     a.href = URL.createObjectURL(new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8' }));
     a.download = `換班報表_${month}.csv`; a.click();
   };
+}
+
+// ===== 🛡 已核准的換班不可被舊畫面蓋掉 =====
+// 情境:護理長核准換班後,另一台電腦(或沒重新載入的舊畫面)存檔/公告,把班表存回換班前的樣子。
+// 作法:存檔、公告、自動同步之前,拿雲端「已核准」的換班對一次畫面上的班表;
+//   某筆換班的格子「完全是換班前的樣子、而且沒有換班記號」→ 判定是被蓋掉,補回去。
+//   (格子上還有換班記號 = 有人在核准後刻意再改過,不會動它。)
+const _lostSwapDeclined = new Set();
+async function findLostSwaps(month) {
+  const out = [];
+  try {
+    if (!month || month !== state.month) return out;
+    await ensureFirebase();
+    const { ref, get } = window._fbHelpers;
+    const snap = await get(ref(_firebaseDb, swapPath(month)));
+    if (!snap || !snap.exists()) return out;
+    const byName = {};
+    (state.staff || []).forEach(p => { if (p && p.name) byName[p.name] = p.id; });
+    const cell = (pid, d) => String(((state.schedule || {})[pid] || {})[d] || '');
+    const hasMark = (pid, d) => { const f = ((state.scheduleFlags || {})[pid] || {})[d]; return !!(f && f.swapId); };
+    const recs = Object.values(snap.val() || {}).filter(r => r && r.status === 'approved' && r.applied)
+      .sort((a, b) => (a.approvedAt || 0) - (b.approvedAt || 0));
+    const taken = new Set();   // 同一組人同一天重複送的申請,只補一次
+    recs.forEach(r => {
+      const fid = byName[r.fromName], tid = r.self ? fid : byName[r.toName];
+      const days = (r.days || []).filter(Boolean);
+      if (!fid || !tid || !days.length) return;
+      const sig = [r.fromName, r.self ? '' : r.toName, days.map(x => x.day + ':' + x.fromShift + '>' + x.toShift).join(',')].join('|');
+      const pre = days.every(x => {
+        const f = String(x.fromShift || ''), t = String(x.toShift || '');
+        if (hasMark(fid, x.day) || (!r.self && hasMark(tid, x.day))) return false;
+        return r.self ? cell(fid, x.day) === f : (cell(fid, x.day) === f && cell(tid, x.day) === t);
+      });
+      if (pre && !taken.has(sig) && !_lostSwapDeclined.has(sig)) { taken.add(sig); out.push({ r, fid, tid, sig }); }
+    });
+  } catch (e) { console.warn('[換班保護] 檢查失敗', e); }
+  return out;
+}
+function restoreLostSwaps(list) {
+  list.forEach(({ r, fid, tid }) => {
+    (r.days || []).forEach(x => {
+      if (!x) return;
+      if (!state.schedule[fid]) state.schedule[fid] = {};
+      if (r.self) {
+        markSwapCell(fid, x.day, x.fromShift || '', r.id, '本人調換');
+        if (x.toShift) state.schedule[fid][x.day] = x.toShift; else delete state.schedule[fid][x.day];
+        return;
+      }
+      if (!state.schedule[tid]) state.schedule[tid] = {};
+      markSwapCell(fid, x.day, x.fromShift || '', r.id, r.toName);
+      markSwapCell(tid, x.day, x.toShift || '', r.id, r.fromName);
+      if (x.toShift) state.schedule[fid][x.day] = x.toShift; else delete state.schedule[fid][x.day];
+      if (x.fromShift) state.schedule[tid][x.day] = x.fromShift; else delete state.schedule[tid][x.day];
+    });
+  });
+  try { renderTable(); } catch (e) {}
+  try { autoSaveScheduleLocal(); } catch (e) {}
+}
+const _lostSwapText = (list) => list.map(({ r }) => '• ' + (r.self ? r.fromName + ' 自己調換' : r.fromName + ' ⇄ ' + r.toName) + ':'
+  + (r.days || []).map(x => x.day + '日').join('、')).join('\n');
+// 回傳 true = 可以繼續存;false = 先不要寫雲端(只會出現在自動同步)
+async function guardLostSwaps(month, interactive) {
+  const lost = await findLostSwaps(month);
+  if (!lost.length) return true;
+  if (interactive) {
+    if (confirm(`🛡 發現 ${lost.length} 筆「已核准的換班」不在你畫面的班表上:\n\n${_lostSwapText(lost)}\n\n`
+      + `通常是這個畫面比較舊(核准之後沒有重新載入)。\n\n按「確定」= 先把這些換班補回班表再存(建議)\n按「取消」= 不補,照畫面上的班表存`)) {
+      restoreLostSwaps(lost);
+    } else {
+      lost.forEach(({ sig }) => _lostSwapDeclined.add(sig));
+    }
+    return true;
+  }
+  if (typeof _swapToast === 'function' && !window._lostSwapToastOn) {
+    window._lostSwapToastOn = true;
+    window._lostSwapPending = lost;
+    _swapToast(`🛡 <b>有 ${lost.length} 筆已核准的換班不在這個畫面的班表上</b>,自動同步先暫停,以免把換班蓋掉。<br>${escapeHTML(_lostSwapText(lost)).replace(/\n/g, '<br>')}`
+      + `<div style="margin-top:6px"><button onclick="restoreLostSwaps(window._lostSwapPending||[]);window._lostSwapToastOn=false;this.closest('div').parentNode.remove();try{triggerAutoSync()}catch(e){}" style="padding:4px 12px;background:#fff;color:#4c1d95;border:none;border-radius:6px;font-weight:700">補回換班</button></div>`, null, 0);
+  }
+  return false;
 }
 
 // ===== 👤 換班代理人 + 🔔 換班即時通知(護理師、技助兩個排班頁共用同一段)=====
@@ -17891,6 +17972,7 @@ function copyPublishLink() {
 
 // 公告 = 寫入 Firebase + 設 status: 'published'
 async function doPublishView() {
+  try { await guardLostSwaps(state.month, true); } catch (e) {}   // 🛡 公告前先確認已核准的換班都在班表上
   if (window.__appOutdated) {
     if (!confirm('⚠ 這個視窗的排班系統是舊版,線上已經有新版。\n\n舊版存檔可能把別人的修改或公告說明蓋掉。\n建議先按「取消」→ 點畫面上方紅色列的「立即更新」(你目前的修改已存在這台電腦,更新後會還原)。\n\n仍要用舊版繼續嗎?')) return false;
   }
@@ -18507,6 +18589,7 @@ function triggerAutoSync() {
   _autoSyncState.pendingTimer = setTimeout(async () => {
     try {
       await ensureFirebase();
+      if (!(await guardLostSwaps(state.month, false))) return;   // 🛡 有已核准的換班不在畫面上 → 先不要自動寫雲端
       const { ref, update, get, set } = window._fbHelpers;
       const monthKey = state.month.replace(/[.#$\[\]/]/g, '_');
 
