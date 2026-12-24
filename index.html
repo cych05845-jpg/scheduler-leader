@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-11-30-v63 (「雲端較新」提醒只針對正在排的月份,切月份自動消失) -->
+<!-- VERSION: 2026-12-24-v64 (AI 助理:程式先判讀日期/班別/加人或減人,附當天名單;答反會退回重答) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -19674,8 +19674,148 @@ function toggleSidePanelCollapse() {
     }
   }
 
+  // ==================== 先用程式讀懂護理長的話(日期、班別、方向),再交給 AI ====================
+  // 目的:AI 常把「12 號多一個人出來上 D 班」(要加人)誤會成「誰 12 號可以放假」(要減人)。
+  // 日期、班別、加人/減人這三件事由程式先判讀並寫進提示,同時附上那一天的實際名單,AI 只負責挑人。
+  function parseUserIntent(msg) {
+    const text = String(msg || '');
+    const curM = Number(String(state.month || '').slice(5));
+    const maxD = (typeof getDaysInMonth === 'function') ? getDaysInMonth(state.month) : 31;
+    const days = [], otherMonth = [];
+    let rest = text;
+    // 「1/12」「1月12日」「1-12」= 月/日
+    rest = rest.replace(/(\d{1,2})\s*[\/月\-]\s*(\d{1,2})\s*[日號号]?/g, (m0, a, b) => {
+      const mo = Number(a), d = Number(b);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        if (mo === curM && d <= maxD) days.push(d); else otherMonth.push(`${mo}/${d}`);
+        return ' ';
+      }
+      return m0;
+    });
+    // 「12號」「12日」
+    rest.replace(/(\d{1,2})\s*[日號号]/g, (m0, a) => { const d = Number(a); if (d >= 1 && d <= maxD) days.push(d); return m0; });
+    // 班別
+    let shift = '';
+    const sm = text.match(/([DENM])\s*班/i) || text.match(/上\s*([DENM])(?![a-zA-Z])/i);
+    if (sm) shift = sm[1].toUpperCase();
+    else if (/白班/.test(text)) shift = 'D';
+    else if (/小夜/.test(text)) shift = 'E';
+    else if (/大夜/.test(text)) shift = 'N';
+    // 方向
+    const strongAdd = /出來上|來上班|來上|回來上|補人|補一|補個|缺人|缺一|缺\s*\d|少一個人|少一人|少\s*\d\s*人|人力不足|人力不夠|不夠人|找人上|找誰上|叫.{0,6}上班|調.{0,6}來上|支援/.test(text);
+    const softAdd = /多(一|1|兩|2|二|三|3|幾)?\s*(個|位|名)?\s*人|加(一|1|兩|2)?\s*(個|位)?\s*人|增加人力|加派/.test(text);
+    const remove = /放假|休假|可以休|能休|讓.{0,8}休|排休|減(一|1)?\s*(個|位)?\s*人|人太多|太多人|多排了|超編/.test(text);
+    let dir = '';
+    if (strongAdd) dir = 'add';
+    else if (softAdd && !remove) dir = 'add';
+    else if (remove && !softAdd) dir = 'remove';
+    return { days: [...new Set(days)].slice(0, 3), otherMonth, shift, dir };
+  }
+
+  const REST_CODES = ['o', 'off', 'OFF', 'V', ''];
+  function dayDemand(d) {
+    const Dm = (state.rules && state.rules.demand) || {};
+    const [y, m] = state.month.split('-').map(Number);
+    const wday = new Date(y, m - 1, d).getDay();
+    const hol = (typeof isHoliday === 'function') && isHoliday(state.month, d);
+    if (wday === 0 || hol) return Dm.sunday || { D: 15, E: 15, N: 9 };
+    if (wday === 1) return Dm.monday || { D: 14, E: 14, N: 10 };
+    return Dm.weekday || { D: 14, E: 14, N: 9 };
+  }
+  // 如果這個人第 d 天改成上班,會連續上幾天
+  function runIfWork(pid, d) {
+    const sch = state.schedule[pid] || {};
+    const maxD = getDaysInMonth(state.month);
+    const works = (x) => { const v = String(sch[x] || '').replace(/'/g, '').split('/')[0]; return ['D', 'E', 'N', 'M'].includes(v); };
+    let n = 1;
+    for (let x = d - 1; x >= 1 && works(x); x--) n++;
+    for (let x = d + 1; x <= maxD && works(x); x++) n++;
+    return n;
+  }
+  function buildDayContext(intent) {
+    if (!intent.days.length) return '';
+    const [y, m] = state.month.split('-').map(Number);
+    const dow = ['日', '一', '二', '三', '四', '五', '六'];
+    const maxD = getDaysInMonth(state.month);
+    let out = '';
+    intent.days.forEach(d => {
+      const need = dayDemand(d);
+      const on = { D: [], E: [], N: [], M: [] }, restList = [];
+      (state.staff || []).forEach(p => {
+        if (!p || !p.name) return;
+        if (p.note && /離職|留停/.test(p.note)) return;
+        const counts = (typeof isCountingForCapacity === 'function') ? isCountingForCapacity(p) : true;
+        const v = String((state.schedule[p.id] || {})[d] || '');
+        const base = v.replace(/'/g, '').split('/')[0];
+        if (on[base]) { on[base].push(p.name + (counts ? '' : '(不算人力)')); return; }
+        if (!counts) return;                       // 不算人力的人叫來也不算數,不列為候選
+        if (!REST_CODES.includes(v)) return;
+        const sch = state.schedule[p.id] || {};
+        const around = [];
+        for (let x = Math.max(1, d - 3); x <= Math.min(maxD, d + 3); x++) around.push(`${x}=${sch[x] || '·'}${x === d ? '◄' : ''}`);
+        const pref = p.preferredShift || '?';
+        const swap = (Array.isArray(p.canSwapTo) ? p.canSwapTo : []).join('') || '-';
+        const run = runIfWork(p.id, d);
+        const code = v || '空';
+        let tag;
+        if (v === 'OFF') tag = '❌不可動(抽中預假)';
+        else if (v === 'V') tag = '❌特休,不要動';
+        else if (run > 6) tag = `❌叫來會連上 ${run} 天`;
+        else if (v === 'off') tag = `△可叫(但這是他申請的預假,盡量保留),來上會連上 ${run} 天`;
+        else tag = `✓可叫,來上會連上 ${run} 天`;
+        restList.push({ rank: tag[0] === '✓' ? 0 : tag[0] === '△' ? 1 : 2, line: `- ${p.name}:當天 ${code}|主${pref} 可代${swap}|${around.join(' ')}|${tag}` });
+      });
+      const cnt = (k) => on[k].filter(n => !/不算人力/.test(n)).length;
+      out += `\n\n# 📅 ${m}/${d}(${dow[new Date(y, m - 1, d).getDay()]})當天實際狀況 — 由系統算好,請直接採用,不要自己重數\n`;
+      out += `- D:${cnt('D')} 人(需求 ${need.D})|E:${cnt('E')} 人(需求 ${need.E})|N:${cnt('N')} 人(需求 ${need.N})\n`;
+      ['D', 'E', 'N'].forEach(k => { out += `- 當天上 ${k}:${on[k].join('、') || '(無)'}\n`; });
+      out += `\n## 當天沒上班的人(要「加人」只能從這裡挑,✓ 優先)\n`;
+      out += restList.sort((a, b) => a.rank - b.rank).map(r => r.line).join('\n') || '(沒有人休假)';
+    });
+    return out;
+  }
+  function buildIntentBlock(intent) {
+    const [, m] = state.month.split('-').map(Number);
+    const lines = [];
+    if (intent.otherMonth.length) lines.push(`- ⚠ 護理長提到 ${intent.otherMonth.join('、')},但畫面上的班表是 ${m} 月。請在 reply 第一句提醒她先切換到那個月份,不要拿 ${m} 月的資料硬回答。`);
+    if (intent.days.length) lines.push(`- 日期:${intent.days.map(d => m + '/' + d).join('、')}(「${m}/12」這種寫法是 ${m} 月 12 日,不是分數,也不是 1 號到 12 號)`);
+    if (intent.shift) lines.push(`- 班別:${intent.shift} 班`);
+    if (intent.dir === 'add') {
+      lines.push(`- 方向:**加人(增加上班人數)** — 要從「當天沒上班的人」裡找人來上${intent.shift ? ' ' + intent.shift + ' 班' : '班'}。`);
+      lines.push(`- 所以這一輪的 suggestions 必須是 from = o 或 off、to = ${intent.shift || '目標班別'}${intent.days.length ? '、day = ' + intent.days.join(' 或 ') : ''}。`);
+      lines.push(`- ❌ 絕對不要回答「誰可以放假」,也不要把任何人從上班改成休假。護理長沒有要讓人休假。`);
+    } else if (intent.dir === 'remove') {
+      lines.push(`- 方向:**減人(讓人休假)** — 要從「當天有上班的人」裡找可以改休的人。suggestions 是 from = 班別、to = o。`);
+      lines.push(`- ❌ 不要建議叫休假的人來上班。`);
+    } else {
+      lines.push(`- 方向:系統無法確定是要加人還是減人。請依下方「用語對照」判斷;真的無法判斷時,suggestions 給空陣列,並在 reply 反問護理長「是要多一個人來上班,還是讓一個人休假?」`);
+    }
+    return '\n\n# 🎯 系統先判讀的需求(這是程式判讀的結果,請以此為準)\n' + lines.join('\n');
+  }
+  // 檢查 AI 的建議有沒有答對方向
+  function checkSuggestionsAgainstIntent(intent, sugs) {
+    if (intent.dir !== 'add' && intent.dir !== 'remove') return { ok: true, kept: sugs, dropped: [] };
+    const isRest = (v) => ['o', 'off', 'OFF', 'V', '', 'O'].includes(String(v == null ? '' : v));
+    const dayOk = (s) => !intent.days.length || intent.days.includes(Number(s.day));
+    const kept = [], dropped = [];
+    let hit = 0;
+    sugs.forEach(s => {
+      const opposite = intent.dir === 'add'
+        ? (dayOk(s) && !isRest(s.from) && isRest(s.to))
+        : (dayOk(s) && isRest(s.from) && !isRest(s.to));
+      if (opposite) { dropped.push(s); return; }
+      kept.push(s);
+      const match = intent.dir === 'add'
+        ? (dayOk(s) && isRest(s.from) && !isRest(s.to) && (!intent.shift || String(s.to).toUpperCase() === intent.shift))
+        : (dayOk(s) && !isRest(s.from) && isRest(s.to));
+      if (match) hit++;
+    });
+    return { ok: hit > 0 || sugs.length === 0, kept, dropped, hit };
+  }
+
   // ==================== Prompt 組成 ====================
-  function buildPrompt(userMsg) {
+  function buildPrompt(userMsg, intent, retryNote) {
+    intent = intent || parseUserIntent(userMsg);
     const summary = (typeof buildScheduleSummary === 'function') ? buildScheduleSummary() : '';
 
     // 違規 context
@@ -19733,9 +19873,24 @@ ${summary}
 ${capabilityTable}
 ${violCtx}
 ${history}
+${buildDayContext(intent)}
 
 # 護理長這輪說
 ${userMsg}
+${buildIntentBlock(intent)}
+${retryNote ? '\n\n# ⚠ 上一次回答被退回\n' + retryNote : ''}
+
+# 第一步:先確認你聽懂了(最重要)
+回答前先分清楚護理長要的是哪一種,並在 reply 的**第一句**用「理解:…」複述(例如「理解:1/12 D 班要多 1 個人來上班。」)。
+
+用語對照:
+- 「多一個人出來上 X 班」「補人」「缺人」「人力不夠」「找人來上」「叫誰來上班」 = **加人**:從當天休假(o / off)的人裡找人**來上班**。suggestions 是 o→X。
+- 「誰可以放假」「讓誰休」「人太多」「多排了」 = **減人**:從當天上班的人裡找人**改休**。suggestions 是 X→o。
+- 「A 跟 B 換」「對調」 = 對調:成對給建議。
+- 只是問問題(為什麼、幾個人、誰上什麼班) = 直接回答,suggestions 給空陣列。
+⚠ 「多一個人」的意思是「需要再多一個人來上班」,不是「多出一個人可以放假」。兩者方向相反,不可以答反。
+⚠ 「1/12」是幾月幾日(1 月 12 日),不是分數。
+護理長問的是哪一天、哪一班,就只處理那一天那一班,不要自己換成別天。
 
 # 你的任務
 回應護理長,並**只要有具體建議改動,就一律用下面 JSON 格式**回。
@@ -19768,14 +19923,23 @@ ${userMsg}
       "from": "D",
       "to": "o",
       "priority": "high",
-      "reason": "張小芳 6/15 是連上第 7 天,改 o 可解決連續上班違規;她主班 D 改休不影響能力配置"
+      "reason": "(減人的例子)張小芳 6/15 是連上第 7 天,改 o 可解決連續上班違規;她主班 D 改休不影響能力配置"
+    },
+    {
+      "name": "李小明",
+      "day": 12,
+      "from": "o",
+      "to": "D",
+      "priority": "high",
+      "reason": "(加人的例子)李小明 12 日原本排休 o,主班 D,叫來上 D 後連上 3 天,不違反連續上班規定"
     }
   ]
 }
 \`\`\`
 
+上面兩筆只是格式範例,方向要照護理長這輪的需求,不要照抄。
 如果沒有具體建議(例如護理長只在問「為什麼這樣建議」),suggestions 可以是空陣列。
-請至少給 1-5 個具體 suggestions(除非真的無解)。`;
+要加人或減人時,請給 2-5 個候選人讓護理長挑(除非真的無解),並在 reason 寫出這個人當天原本的班、主班/可代、改完後連上幾天。`;
   }
 
   function parseAIResponse(text) {
@@ -19816,12 +19980,27 @@ ${userMsg}
     scrollToBottom();
 
     try {
-      const prompt = buildPrompt(text);
-      const responseText = await callGeminiAI(prompt);
-      const parsed = parseAIResponse(responseText);
+      const intent = parseUserIntent(text);
+      let parsed = parseAIResponse(await callGeminiAI(buildPrompt(text, intent)));
+      // ★ 答反了(要加人卻建議放假,或相反)→ 退回去重答一次;還是不對就把答反的建議拿掉並說明
+      let chk = checkSuggestionsAgainstIntent(intent, parsed.suggestions);
+      if (!chk.ok) {
+        const want = intent.dir === 'add'
+          ? `護理長要的是「加人」:${intent.days.length ? intent.days.join('、') + ' 日' : ''}找休假的人來上${intent.shift ? ' ' + intent.shift + ' 班' : '班'}(from 是 o/off,to 是${intent.shift || '班別'})。你上一次的建議沒有一筆是這個方向。請只從「當天沒上班的人」裡標 ✓ 的人挑。`
+          : `護理長要的是「減人」:${intent.days.length ? intent.days.join('、') + ' 日' : ''}找上班的人改休(from 是班別,to 是 o)。你上一次的建議沒有一筆是這個方向。`;
+        parsed = parseAIResponse(await callGeminiAI(buildPrompt(text, intent, want)));
+        chk = checkSuggestionsAgainstIntent(intent, parsed.suggestions);
+      }
+      parsed.suggestions = chk.kept;
 
       document.getElementById(thinkingId)?.remove();
       addMessage('assistant', parsed.reply, parsed.suggestions);
+      if (chk.dropped && chk.dropped.length) {
+        addMessage('system', `已拿掉 ${chk.dropped.length} 筆方向相反的建議(你要的是${intent.dir === 'add' ? '加人上班' : '讓人休假'},AI 卻建議${intent.dir === 'add' ? '改成休假' : '叫人來上班'})。`);
+      }
+      if (!chk.ok) {
+        addMessage('system', `⚠ AI 這次沒有給出符合「${intent.dir === 'add' ? '加人' : '減人'}」的建議。請換個說法再問一次,例如「${intent.days[0] || 12} 號 ${intent.shift || 'D'} 班缺一個人,找休假的人來上」。`);
+      }
 
       // 把建議加入 pendingSugs(供 fab badge 計算)
       parsed.suggestions.forEach(s => ChatState.pendingSugs.push(s));
