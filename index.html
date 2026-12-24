@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-24-v64 (AI 助理:程式先判讀日期/班別/加人或減人,附當天名單;答反會退回重答) -->
+<!-- VERSION: 2026-12-24-v65 (AI 助理先判讀加人/減人;載入雲端班表不再弄丟排科的性別標記) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -4688,7 +4688,8 @@ async function loadScheduleFromCloud(month) {
       fbData.staff.forEach(op => { if (op && op.name) byName[op.name] = op; });
       const KEEP = ['peakStage', 'capabilities', 'status', 'statusDate', 'dispatch',
                     'note', 'special', 'fixedShift', 'preferredShift', 'canSwapTo',
-                    'hireDate', 'level', 'advisor'];
+                    'hireDate', 'level', 'advisor',
+                    'gender', 'deptAvoid', 'mentor'];   // ★ 排科用的性別/避排科別:公告格式沒有這些欄位,不補回就會消失
       let filled = 0;
       staff = staff.map(p => {
         const op = p && p.name ? byName[p.name] : null;
@@ -4704,6 +4705,18 @@ async function loadScheduleFromCloud(month) {
       });
       if (filled) console.log('[雲端載入] 已從 fullBackup 補回', filled, '個人員欄位(能力/狀態等)');
     }
+    // ★ 雲端兩份都沒有性別時,用這台電腦人員主檔裡記的(按姓名)
+    try {
+      const master = JSON.parse(localStorage.getItem('schedulerStaff') || '{}');
+      staff = staff.map(p => {
+        const md = p && p.name ? master[p.name] : null;
+        if (!md) return p;
+        const m = Object.assign({}, p);
+        if (!m.gender && md.gender) m.gender = md.gender;
+        if ((!m.deptAvoid || !m.deptAvoid.length) && md.deptAvoid && md.deptAvoid.length) m.deptAvoid = md.deptAvoid;
+        return m;
+      });
+    } catch (e) {}
 
     return {
       month: month,
