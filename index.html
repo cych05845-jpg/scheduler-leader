@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v74 (規則檢查精簡:連上6天才提醒、假日只看整月無週六/週日休、大夜後接班與連假次數不再提醒) -->
+<!-- VERSION: 2026-12-28-v75 (規則檢查再精簡:大夜次數上限、排到非能力班不再提醒) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -10098,15 +10098,7 @@ function checkViolations() {
       });
     }
 
-    // Max night count
-    if (nightCount > R.maxNight) {
-      viols.push({
-        level: 'warn',
-        title: `${p.name}: 大夜 ${nightCount} 次`,
-        detail: `超過月上限 ${R.maxNight} 次`,
-      });
-    }
-
+    // (2026-12-28 護理長決定)大夜次數超過月上限、排到非能力班 不再提醒
     const hasAnyShift = Object.values(s).some(v => v === 'D' || v === 'E' || v === 'N' || v === 'M');
     // (2026-12-28 護理長決定)假日只檢查「整月沒有週六休/週日休」;週六日上班次數、連假次數不再提醒
 
@@ -10136,47 +10128,6 @@ function checkViolations() {
       }
     }
 
-  });
-
-  // === 能力集合檢查:某人被排到 preferredShift 與 canSwapTo 都沒勾的班 ===
-  // 邏輯:能力 = preferredShift ∪ canSwapTo,任一勾選就算能上
-  // 違規等級:警告(黃色,非錯誤) — 因為臨時跨能力上班是可被允許的
-  // 排除:沒有 preferredShift 且 canSwapTo 為空的人(代表這個欄位本來就沒設,不檢查)
-  state.staff.forEach(p => {
-    if (p.note && /夜護|實習|病假|離職|留停/.test(p.note)) return;
-    const pref = p.preferredShift || '';
-    const swap = Array.isArray(p.canSwapTo) ? p.canSwapTo : [];
-    // 如果整個能力欄位都沒設,跳過(避免老資料全部跳警告)
-    if (!pref && swap.length === 0) return;
-    const capable = new Set([pref, ...swap].filter(s => ['D','E','N','M'].includes(s)));
-    if (capable.size === 0) return;
-
-    const sched = state.schedule[p.id] || {};
-    const offDays = [];
-    Object.keys(sched).forEach(dKey => {
-      const d = parseInt(dKey, 10);
-      const sh = sched[d];
-      if (!['D','E','N','M'].includes(sh)) return;  // 只檢查工作班
-      if (!capable.has(sh)) offDays.push({ day: d, shift: sh });
-    });
-
-    if (offDays.length > 0) {
-      // 依班別歸類,避免一個人冒 10 條
-      const byShift = {};
-      offDays.forEach(o => {
-        if (!byShift[o.shift]) byShift[o.shift] = [];
-        byShift[o.shift].push(o.day);
-      });
-      Object.keys(byShift).forEach(sh => {
-        const days = byShift[sh].sort((a,b) => a-b);
-        const capLabel = Array.from(capable).join('/') || '(未設定)';
-        viols.push({
-          level: 'warn',
-          title: `${p.name}: 排到非能力班 ${sh}`,
-          detail: `${sh} 班 ${days.length} 天(${days.join(',')}日);能力勾選:${capLabel}`,
-        });
-      });
-    }
   });
 
   return viols;
