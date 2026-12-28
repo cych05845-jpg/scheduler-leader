@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-24-v65 (AI 助理先判讀加人/減人;載入雲端班表不再弄丟排科的性別標記) -->
+<!-- VERSION: 2026-12-28-v66 (浮動畫筆工具列換螢幕後不會跑到畫面外) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -18861,14 +18861,16 @@ function toggleSidePanelCollapse() {
     if (!bar) return;
     if (State.pos.left != null && State.pos.top != null) {
       // 套用前先確保在可視範圍內(視窗 resize 後可能跑掉)
-      const w = bar.offsetWidth || 500;
+      // ★ 工具列還沒顯示時量不到寬度,以前用 500 當預設 → 換到小螢幕時會有一大半跑到畫面外
+      const w = bar.offsetWidth || 760;
       const h = bar.offsetHeight || 50;
-      let left = Math.max(0, Math.min(window.innerWidth - w, State.pos.left));
-      let top = Math.max(0, Math.min(window.innerHeight - h, State.pos.top));
+      let left = Math.max(0, Math.min(window.innerWidth - w - 8, State.pos.left));
+      let top = Math.max(0, Math.min(window.innerHeight - h - 8, State.pos.top));
       bar.style.left = left + 'px';
       bar.style.top = top + 'px';
       bar.style.right = 'auto';
       bar.style.bottom = 'auto';
+      bar.style.transform = 'none';
     } else {
       // 預設位置:畫面下方置中偏左(在表格區下方,不擋 AI 對話)
       bar.style.left = '50%';
@@ -18883,6 +18885,7 @@ function toggleSidePanelCollapse() {
     State.visible = true;
     $('floating-brush-bar').classList.add('active');
     $('floating-brush-toggle').classList.remove('active');
+    applyPosition();   // 顯示後才量得到實際寬度,再確認一次沒有跑出畫面
     savePrefs();
     syncFromMain();  // 顯示時先同步主畫筆的當前狀態
   }
@@ -19090,6 +19093,7 @@ function toggleSidePanelCollapse() {
 
     // 初次同步
     setTimeout(syncFromMain, 100);
+    setTimeout(applyPosition, 300);   // 顯示後再校正一次位置
 
     // 視窗 resize 時重新檢查位置
     window.addEventListener('resize', () => {
