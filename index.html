@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v69 (能力配置:只能上治療區+留觀區的上限預設改為每班 8 人) -->
+<!-- VERSION: 2026-12-28-v70 (護理師/技助排班頁共用登入,切換不用再登入) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -3905,6 +3905,16 @@ const IS_LEADER_EDITION = true;
 // 部署 Apps Script 後在這裡填入 Web App URL
 const BACKEND_URL = 'https://script.google.com/macros/s/AKfycbwvr5TCo7p85eE8S7_5hV_KBb_x_frJFMA8yq8mS4i1a6Z39YESfmFKHbqI2JVk4lvp/exec';
 
+// ★ 護理師排班頁和技助排班頁共用同一組登入(同一個後端、同一個帳號)。
+//   其中一頁已登入、這一頁沒有(或已過期)→ 直接沿用,不用再登入一次。
+(function shareSchedulerLogin() {
+  try {
+    const valid = (raw) => { try { const o = JSON.parse(raw || 'null'); return !!(o && o.token && o.expiresAt && new Date(o.expiresAt).getTime() > Date.now()); } catch (e) { return false; } };
+    const mine = localStorage.getItem('leaderSession'), other = localStorage.getItem('aideLeaderSession');
+    if (!valid(mine) && valid(other)) localStorage.setItem('leaderSession', other);
+  } catch (e) {}
+})();
+
 // ============================================================
 // BACKEND API HELPER
 // ============================================================
@@ -4027,6 +4037,7 @@ async function tryLogin() {
         role: result.role,
         loginAt: new Date().toISOString(),
       }));
+      try { localStorage.setItem('aideLeaderSession', localStorage.getItem('leaderSession')); } catch (e) {}   // 另一個排班頁也算已登入
       document.getElementById('leader-login-overlay').style.display = 'none';
       document.getElementById('logout-btn').style.display = '';
       showWelcomeMessage(result.name);
@@ -4048,6 +4059,7 @@ async function tryLogin() {
 function leaderLogout() {
   if (!confirm('確定登出?')) return;
   localStorage.removeItem('leaderSession');
+  localStorage.removeItem('aideLeaderSession');   // 兩個排班頁一起登出
   location.reload();
 }
 
