@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v76 (公式估算休假天數改準:只算有算人力的人、扣特休/行政班/公假、每日需求與缺人檢查一致) -->
+<!-- VERSION: 2026-12-28-v77 (留停人員不再消失:建立新月份/存主檔/雲端載入都保留留停的人,可復職回原位;可從之前月份找回) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -1998,7 +1998,7 @@ td.cell.viol-consec { outline: 2px dashed var(--err); outline-offset: -2px; }
       </h3>
       <div class="side-collapsible-body" style="display: none">
         <div style="font-size: 0.82rem; color: var(--ink-mute); margin-bottom: 0.5rem">
-          留停人員不會在班表畫面顯示,也不會出現在匯出檔。要把人設為留停,點班表中的「姓名」進入員工編輯。
+          留停人員不會在班表畫面顯示、不算人力,也不會出現在匯出檔;每個月都會留在這裡,按「復職」就回到班表原本的位置。要把人設為留停,點班表中的「姓名」進入員工編輯。
         </div>
         <div id="leave-staff-list" style="font-size: 0.9rem"></div>
       </div>
@@ -4750,6 +4750,16 @@ async function loadScheduleFromCloud(month) {
       });
       if (filled) console.log('[雲端載入] 已從 fullBackup 補回', filled, '個人員欄位(能力/狀態等)');
     }
+    // ★ 公告資料不含留停的人 → 從 fullBackup 補回(放回原本的位置),否則一載入留停名單就空了
+    if (fbData && Array.isArray(fbData.staff)) {
+      const fbOrder = fbData.staff.map(x => x && x.name);
+      const names = staff.map(x => x.name);
+      fbData.staff.forEach(op => {
+        if (!op || !op.name || op.status !== 'leave' || names.includes(op.name)) return;
+        _insertNameByOrder(names, op.name, fbOrder);
+        staff.splice(names.indexOf(op.name), 0, op);
+      });
+    }
     // ★ 雲端兩份都沒有性別時,用這台電腦人員主檔裡記的(按姓名)
     try {
       const master = JSON.parse(localStorage.getItem('schedulerStaff') || '{}');
@@ -5734,6 +5744,14 @@ function updateSidePanelSummary() {
 function toggleLeaveSection() { toggleSidePanelSection('sec-leave'); }
 function toggleReorderSection() { toggleSidePanelSection('sec-reorder'); }
 
+// 主檔裡狀態是留停、但不在這個月名單上的人
+function _leaveOnlyInMaster() {
+  try {
+    const master = loadStaffData();
+    const have = new Set(state.staff.map(p => p.name));
+    return Object.keys(master).filter(n => master[n] && master[n].status === 'leave' && !have.has(n)).map(n => Object.assign({ name: n }, master[n]));
+  } catch (e) { return []; }
+}
 // 渲染留停人員清單(在右下角)
 function renderLeaveStaffList() {
   const listEl = $('leave-staff-list');
@@ -5741,23 +5759,99 @@ function renderLeaveStaffList() {
   if (!listEl) return;
 
   const onLeave = state.staff.filter(p => p.status === 'leave');
-  if (countEl) countEl.textContent = onLeave.length > 0 ? `(${onLeave.length} 人)` : '';
+  const masterOnly = _leaveOnlyInMaster();
+  const total = onLeave.length + masterOnly.length;
+  if (countEl) countEl.textContent = total > 0 ? `(${total} 人)` : '';
 
-  if (onLeave.length === 0) {
-    listEl.innerHTML = '<div style="color: var(--ink-mute); font-style: italic; padding: 0.3rem 0">目前沒有留停人員</div>';
-    return;
-  }
-
-  listEl.innerHTML = onLeave.map(p => {
+  const row = (p, btn) => {
     const dateLabel = p.statusDate ? `(${p.statusDate} 起)` : '';
     return `<div style="display: flex; align-items: center; justify-content: space-between; padding: 0.4rem 0.5rem; border-bottom: 1px solid #eee; gap: 0.5rem">
       <div style="flex: 1; min-width: 0">
-        <div style="font-weight: 600">${p.name} <span class="level-tag level-${p.level}" style="font-size: 0.78rem">${p.level}</span></div>
+        <div style="font-weight: 600">${escapeHTML(p.name)} <span class="level-tag level-${escapeHTML(p.level || '')}" style="font-size: 0.78rem">${escapeHTML(p.level || '')}</span></div>
         <div style="font-size: 0.78rem; color: var(--ink-mute)">${dateLabel}</div>
-      </div>
-      <button onclick="restoreFromLeave('${p.id}')" style="padding: 3px 8px; font-size: 0.82rem; background: white; border: 1px solid var(--accent); color: var(--accent); border-radius: 3px; cursor: pointer; flex-shrink: 0">→ 設為在職</button>
-    </div>`;
-  }).join('');
+      </div>${btn}</div>`;
+  };
+  const BTN = 'padding: 3px 8px; font-size: 0.82rem; background: white; border: 1px solid var(--accent); color: var(--accent); border-radius: 3px; cursor: pointer; white-space: nowrap';
+  let html = '';
+  if (total === 0) html += '<div style="color: var(--ink-mute); font-style: italic; padding: 0.3rem 0">目前沒有留停人員</div>';
+  html += onLeave.map(p => row(p, `<button onclick="restoreFromLeave('${p.id}')" style="${BTN}">↩ 復職</button>`)).join('');
+  html += masterOnly.map(p => row(p, `<button data-n="${escapeHTML(p.name)}" onclick="restoreLeaveFromMaster(this.dataset.n)" style="${BTN}">↩ 復職</button>`)).join('');
+  const keep = (document.getElementById('leave-missing-list') || {}).innerHTML || '';
+  html += `<div style="margin-top: 0.6rem; padding-top: 0.5rem; border-top: 1px dashed #ddd">
+    <button onclick="findMissingStaffFromPrevMonths()" style="padding: 4px 8px; font-size: 0.82rem; background: white; border: 1px solid #cbd5e1; border-radius: 3px; cursor: pointer">🔍 找回之前月份有、這個月沒有的人</button>
+    <div id="leave-missing-list" style="margin-top: 0.4rem"></div></div>`;
+  listEl.innerHTML = html;
+  if (keep && Object.keys(_missingFound).length) _renderMissingFound();
+}
+
+// 主檔裡的留停人員 → 復職:加進這個月名單,放回原本的位置
+function restoreLeaveFromMaster(name) {
+  const master = loadStaffData();
+  const d = master[name];
+  if (!d) return;
+  if (!confirm(`確定把「${name}」設為在職?\n\n會加進這個月的班表,放回原本的位置。`)) return;
+  let order = [];
+  try { order = JSON.parse(localStorage.getItem('schedulerStaffOrder') || '[]') || []; } catch (e) {}
+  const person = Object.assign({}, d, { id: 'p' + Math.random().toString(36).slice(2, 9), name, status: 'active', statusDate: '' });
+  _insertStaffByOrder(person, order);
+  if (!state.schedule[person.id]) state.schedule[person.id] = {};
+  if (typeof saveStaffData === 'function') saveStaffData();
+  renderTable();
+  renderLeaveStaffList();
+}
+
+// 往前找 6 個月的雲端班表:以前在名單上、這個月不在的人 → 可以加進留停名單
+let _missingFound = {};
+function _renderMissingFound() {
+  const box = $('leave-missing-list');
+  if (!box) return;
+  const found = _missingFound, ks = Object.keys(found);
+  if (!ks.length) { box.innerHTML = '<span style="color: var(--ink-mute); font-size: 0.82rem">前 6 個月的名單裡,沒有這個月少掉的人。</span>'; return; }
+  box.innerHTML = '<div style="font-size: 0.8rem; color: var(--ink-mute); margin-bottom: 0.3rem">以下的人之前在名單上、這個月不在。是留停的請按「加入留停」;已離職的不用理會。</div>'
+    + ks.map(n => `<div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.3rem 0.5rem; border-bottom: 1px solid #eee">
+      <span>${escapeHTML(n)} <span style="font-size: 0.78rem; color: var(--ink-mute)">${escapeHTML(found[n].person.level || '')}・最後出現 ${Number(found[n].month.slice(5))} 月${found[n].person.status === 'resigned' ? '・當時已標離職' : ''}</span></span>
+      <button data-n="${escapeHTML(n)}" onclick="addMissingAsLeave(this.dataset.n)" style="padding: 3px 8px; font-size: 0.82rem; background: white; border: 1px solid var(--warn); color: #8a5300; border-radius: 3px; cursor: pointer; white-space: nowrap">⏸ 加入留停</button></div>`).join('');
+}
+async function findMissingStaffFromPrevMonths() {
+  const box = $('leave-missing-list');
+  if (!box) return;
+  box.innerHTML = '<span style="color: var(--ink-mute); font-size: 0.82rem">查詢中…</span>';
+  try {
+    await ensureFirebase();
+    const { ref, get } = window._fbHelpers;
+    const have = new Set(state.staff.map(p => p.name));
+    _leaveOnlyInMaster().forEach(p => have.add(p.name));
+    const [y, m] = state.month.split('-').map(Number);
+    const found = {};
+    for (let k = 1; k <= 6; k++) {
+      const dt = new Date(y, m - 1 - k, 1);
+      const mk = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+      let list = null;
+      for (const path of [`schedules/${mk}/fullBackup/data/staff`, `schedules/${mk}/data/staff`]) {
+        try { const sn = await get(ref(_firebaseDb, path)); if (sn && sn.exists()) { let v = sn.val(); if (typeof v === 'string') v = JSON.parse(v); list = Array.isArray(v) ? v : Object.values(v || {}); if (list.length) break; } } catch (e) {}
+      }
+      if (!list || !list.length) continue;
+      const names = list.map(x => x && x.name);
+      list.forEach(op => { if (op && op.name && !have.has(op.name) && !found[op.name]) found[op.name] = { person: op, month: mk, order: names }; });
+    }
+    _missingFound = found;
+    _renderMissingFound();
+  } catch (e) {
+    box.innerHTML = '<span style="color: var(--err); font-size: 0.82rem">查詢失敗:' + escapeHTML(e.message || String(e)) + '</span>';
+  }
+}
+function addMissingAsLeave(name) {
+  const f = _missingFound[name];
+  if (!f || state.staff.some(p => p.name === name)) return;
+  const person = Object.assign({}, f.person, { id: 'p' + Math.random().toString(36).slice(2, 9), status: 'leave', statusDate: f.person.status === 'leave' ? (f.person.statusDate || '') : '' });
+  delete person._countAsCapacity;
+  _insertStaffByOrder(person, f.order);
+  state.schedule[person.id] = {};
+  delete _missingFound[name];
+  if (typeof saveStaffData === 'function') saveStaffData();
+  renderTable();
+  renderLeaveStaffList();
+  if (typeof _swapToast === 'function') _swapToast(`已把「${escapeHTML(name)}」加入留停名單。記得存到雲端。`);
 }
 
 // 把留停的人改回在職
@@ -9371,7 +9465,7 @@ function renderSidePanel() {
     const body = sec ? sec.querySelector('.side-collapsible-body') : null;
     const countEl = $('leave-section-count');
     if (countEl) {
-      const n = state.staff.filter(p => p.status === 'leave').length;
+      const n = state.staff.filter(p => p.status === 'leave').length + (typeof _leaveOnlyInMaster === 'function' ? _leaveOnlyInMaster().length : 0);
       countEl.textContent = n > 0 ? `(${n} 人)` : '';
     }
     if (body && body.style.display !== 'none') renderLeaveStaffList();
@@ -13188,13 +13282,37 @@ function saveStaffData() {
         prevMonthConsec: p.prevMonthConsec || 0,  // last month's tail consecutive
       };
     });
+    // ★ 留停的人如果不在這個月的名單上,主檔仍要保留(以前整份用本月名單重建 → 留停的人被洗掉、再也叫不回來)
+    let oldOrder = [];
+    try { oldOrder = JSON.parse(localStorage.getItem('schedulerStaffOrder') || '[]') || []; } catch (e) {}
+    const keptLeave = [];
+    try {
+      const old = JSON.parse(localStorage.getItem('schedulerStaff') || '{}') || {};
+      Object.keys(old).forEach(n => { if (!data[n] && old[n] && old[n].status === 'leave') { data[n] = old[n]; keptLeave.push(n); } });
+    } catch (e) {}
     localStorage.setItem('schedulerStaff', JSON.stringify(data));
-    // 順序獨立存(不污染主檔 schema)
+    // 順序獨立存(不污染主檔 schema);留停的人留在原本的位置
     const order = state.staff.map(p => p.name).filter(n => n);
+    keptLeave.forEach(n => _insertNameByOrder(order, n, oldOrder));
     localStorage.setItem('schedulerStaffOrder', JSON.stringify(order));
   } catch (e) {
     console.warn('Failed to save staff data:', e);
   }
+}
+
+// 把 name 插回 list(姓名陣列),位置參考 refOrder:排在「refOrder 裡它前面、而且 list 裡有的那個人」後面
+function _insertNameByOrder(list, name, refOrder) {
+  if (list.includes(name)) return;
+  const i = (refOrder || []).indexOf(name);
+  if (i < 0) { list.push(name); return; }
+  for (let k = i - 1; k >= 0; k--) { const at = list.indexOf(refOrder[k]); if (at >= 0) { list.splice(at + 1, 0, name); return; } }
+  list.unshift(name);
+}
+// 把一個人插回 state.staff,位置參考 refOrder(姓名陣列)
+function _insertStaffByOrder(person, refOrder) {
+  const names = state.staff.map(x => x.name);
+  _insertNameByOrder(names, person.name, refOrder);
+  state.staff.splice(names.indexOf(person.name), 0, person);
 }
 
 // 套用儲存的順序到 state.staff(載入或匯入後呼叫一次)
@@ -14378,7 +14496,7 @@ function executeNewMonth() {
 
     // Determine if should include
     let include = true;
-    if (status === 'leave' && sd && sd <= lastDay) include = (sd > lastDay);
+    // 留停的人照樣帶進名單(狀態維持留停:班表不顯示、不算人力、不匯出),右下角「留停人員」才列得出來、之後才叫得回原位
     if (status === 'resigned' && sd && sd < targetMonthStart) include = false;
 
     if (include) {
@@ -14779,7 +14897,7 @@ state.scheduleFlags = {};  // 同步重置底線旗標
       const status = d.status || 'active';
       const sd = d.statusDate ? new Date(d.statusDate) : null;
       let include = true;
-      if (status === 'leave' && sd && sd <= lastDay) include = (sd > lastDay);
+      // 留停的人照樣帶進名單(狀態維持留停:班表不顯示、不算人力、不匯出),右下角「留停人員」才列得出來、之後才叫得回原位
       if (status === 'resigned' && sd && sd < targetMonthStart) include = false;
       if (include) {
         const id = 'p' + Math.random().toString(36).slice(2, 9);
