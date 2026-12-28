@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v72 (班表上方新增排班步驟提示列:自動判斷進度、提示下一步) -->
+<!-- VERSION: 2026-12-28-v73 (步驟提示:已公告或休假天數已確定就不提醒休假補足;檢查步驟引導用 AI 調整→看能力配置→再公告) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -9813,9 +9813,12 @@ function computeGuideSteps() {
   const short = errs.filter(v => /班缺 \d+ 人/.test(v.title)).length;
   const iso = errs.filter(v => /孤立上班/.test(v.title)).length;
   const otherErr = errs.length - short - iso;
-  let lacking = 0, floor = 0;
+  const published = c.status === 'published';
+  let lacking = 0, floor = 0, restConfirmed = false;
   try {
-    floor = Math.floor(computeOffTargets().floorDays || 0);
+    const _t = computeOffTargets();
+    restConfirmed = !!_t.manualOverride;        // 這個月的休假天數已經由排班者確定(人力不足時本來就排不到公定天數)
+    floor = Math.floor(_t.floorDays || 0);
     cap.forEach(p => {
       if ((p.note && /夜護|病假|離職|實習/.test(p.note)) || p.level === '半日' || p.level === 'HN') return;
       const r = state.schedule[p.id] || {}; let n = 0;
@@ -9849,20 +9852,28 @@ function computeGuideSteps() {
   steps.push({ id: 'auto', label: '自動排班', done: scheduled,
     tip: (bookingDone ? `預假已在班表上(${booked} 格)。` : '') + '按「自動排班」讓系統先排出 D/E/N 的初稿。', btn: '⚡ 自動排班', go: () => openAutoModal() });
   // 4. 休假補足
-  steps.push({ id: 'rest', label: '休假補足', done: scheduled && lacking === 0, needs: 'auto',
+  // 已公告、或這個月的休假天數已確定 → 不再提醒
+  steps.push({ id: 'rest', label: '休假補足', done: scheduled && (lacking === 0 || published || restConfirmed), needs: 'auto',
     tip: `還有 ${lacking} 位休假不到基本天數(${floor} 天)。按「休假補足」讓系統補上。`, btn: '休假補足', go: () => runFairnessFix() });
   // 5. 跳班補足
   steps.push({ id: 'fill', label: '跳班補足', done: scheduled && short === 0, needs: 'auto',
     tip: `還有 ${short} 個班別缺人。按「跳班補足」從人多的班調人過來。`, btn: '跳班補足', go: () => runShiftSwapFix() });
-  // 6. 檢查
+  // 6. 檢查 → 用 AI 調整 → 看能力配置(公告前才擋能力配置;公告後只當提醒)
   const chk = [];
   if (otherErr) chk.push(`紅色違規 ${otherErr} 項`);
   if (iso) chk.push(`上一天放一天 ${iso} 格(橘色虛線框)`);
   if (capBad) chk.push(`能力配置 ${capBad} 天要注意`);
-  steps.push({ id: 'check', label: '檢查', done: scheduled && otherErr === 0 && iso === 0, needs: 'auto', note: capBad ? `能力配置 ${capBad} 天要注意` : '',
-    tip: `公告前請處理:${chk.join('、') || '—'}。清單在右欄「規則檢查」和「能力配置」。`, btn: '看規則檢查', go: () => { _guideOpenSide('sec-viol'); if (capBad) _guideOpenSide('sec-capmix'); } });
+  const vioN = otherErr + iso;
+  const openAI = () => { const f = document.getElementById('ai-chat-fab'); if (f) f.click(); };
+  const openCap = () => _guideOpenSide('sec-capmix');
+  steps.push({ id: 'check', label: '檢查', done: scheduled && vioN === 0 && (capBad === 0 || published), needs: 'auto', note: capBad ? `能力配置 ${capBad} 天要注意` : '',
+    tip: vioN
+      ? `還有:${chk.join('、')}。①先開「AI 助理」,把問題講給它聽(例如「12 號 D 班要多一個人」),請它建議怎麼調;②調完到右欄「能力配置」確認每班 Leader、檢傷、CPR、P 的人數夠不夠;③都沒問題再公告。`
+      : `違規都處理完了,剩能力配置 ${capBad} 天要注意。到右欄「能力配置」看是哪幾天、哪一班偏弱,需要換人可以請「AI 助理」建議;確認後再公告。`,
+    btn: vioN ? '🤖 用 AI 調整' : '🧩 看能力配置', go: vioN ? openAI : openCap,
+    btn2: vioN ? '🧩 看能力配置' : '🤖 用 AI 調整', go2: vioN ? openCap : openAI,
+    btn3: vioN ? '看違規清單' : '', go3: () => _guideOpenSide('sec-viol') });
   // 7. 公告
-  const published = c.status === 'published';
   steps.push({ id: 'publish', label: '公告', done: published && !!ann, needs: 'auto',
     tip: !ann ? `公告說明還是空的。先在右欄「📢 公告說明」寫好並儲存,再公告給同仁。`
       : `都準備好了,按「📢 公告給同仁」。公告後再修改,存檔就會自動更新。`,
@@ -9878,7 +9889,7 @@ function _guideOpenSide(id) {
     if (el) { el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); el.classList.remove('guide-flash'); void el.offsetWidth; el.classList.add('guide-flash'); }
   } catch (e) {}
 }
-function guideGo(i) { const st = _guide.steps[i]; if (st && st.go) { try { st.go(); } catch (e) { console.warn('[步驟提示]', e); } } }
+function guideGo(i, k) { const st = _guide.steps[i]; const f = st && st['go' + (k || '')]; if (f) { try { f(); } catch (e) { console.warn('[步驟提示]', e); } } }
 function renderGuideBar() {
   const bar = document.getElementById('guide-bar');
   if (!bar) return;
@@ -9910,6 +9921,8 @@ function renderGuideBar() {
       const x = steps[cur];
       html += `<div class="g-next"><span style="flex:1;min-width:220px"><b>下一步:${escapeHTML(x.label)}</b> — ${escapeHTML(x.tip)}</span>
         <button class="g-go" onclick="guideGo(${cur})">${escapeHTML(x.btn)}</button>
+        ${x.btn2 ? `<button class="g-go" onclick="guideGo(${cur},2)">${escapeHTML(x.btn2)}</button>` : ''}
+        ${x.btn3 ? `<button class="g-mini" onclick="guideGo(${cur},3)">${escapeHTML(x.btn3)}</button>` : ''}
         ${x.optional ? `<span style="color:#64748b;font-size:.82rem">這個月沒有預假就直接做下一步</span>` : ''}</div>`;
     }
   }
