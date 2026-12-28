@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v70 (護理師/技助排班頁共用登入,切換不用再登入) -->
+<!-- VERSION: 2026-12-28-v71 (不可上一天放一天:自動排班/休假補足/跳班補足後自動清理,排不開的橘框標記;規則檢查列紅色) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -647,6 +647,8 @@ td.shift-empty { background: #fff; color: #ccc; }
 /* 🔄 換過班的格子:框 + 右上角小三角(紫=換班申請、紅=leader 調班),不佔字 */
 td.cell-swap-req { box-shadow: inset 0 0 0 2px #7c3aed; position: relative; }
 td.cell-swap-leader { box-shadow: inset 0 0 0 2px #dc2626; position: relative; }
+/* 🚫 上一天放一天:橘色虛線框 + 右下角橘色角標 */
+td.cell-iso { outline: 2px dashed #ea580c; outline-offset: -3px; background-image: linear-gradient(to top left, #ea580c 0, #ea580c 7px, transparent 7px) !important; background-repeat: no-repeat; }
 td.cell-swap-req::before, td.cell-swap-leader::before {
   content: ''; position: absolute; top: 0; right: 0; width: 0; height: 0;
   border-style: solid; border-width: 0 9px 9px 0; pointer-events: none;
@@ -6200,6 +6202,13 @@ function renderTable() {
       if (noteText) cls += ' cell-with-note';
       const noteTitle = noteText ? `\n📌 ${noteText}` : '';
 
+      // 🚫 上一天放一天 → 橘色虛線框 + 右下角標
+      let isoTitle = '';
+      if ((shift === 'D' || shift === 'E' || shift === 'N') && isCountingForCapacity(p) && isIsolatedWorkDay(p, d)) {
+        cls += ' cell-iso';
+        isoTitle = '\n🚫 上一天放一天:這天前後都是休假';
+      }
+
       // 🔄 換過班的格子:換班申請 → 紫框「換」;leader 現場調班 → 紅框「調」
       const _sf = (state.scheduleFlags && state.scheduleFlags[p.id] && state.scheduleFlags[p.id][d]) || {};
       let swapBadge = '', swapTitle = '', swapAttr = '';
@@ -6217,7 +6226,7 @@ function renderTable() {
         const dispatchTitle = `${p.name} ${d}日 外派支援 ${p.dispatch || '(未填單位)'}`;
         html += `<td class="cell" data-pid="${p.id}" data-day="${d}" onclick="onCellClick(event)" oncontextmenu="onCellRightClick(event); return false;" style="background: #fee2e2; color: #b91c1c; font-weight: 600" title="${dispatchTitle}">外</td>`;
       } else {
-        html += `<td class="${cls}"${swapAttr} data-pid="${p.id}" data-day="${d}" onclick="onCellClick(event)" oncontextmenu="onCellRightClick(event); return false;" title="${p.name} ${d}日 ${shift}${titleSuffix}${markerSuffix}${deptSuffix}${halftimeSuffix}${noteTitle}${swapTitle}">${noteIndicator}${swapBadge}${display}${deptLabel}</td>`;
+        html += `<td class="${cls}"${swapAttr} data-pid="${p.id}" data-day="${d}" onclick="onCellClick(event)" oncontextmenu="onCellRightClick(event); return false;" title="${p.name} ${d}日 ${shift}${titleSuffix}${markerSuffix}${deptSuffix}${halftimeSuffix}${noteTitle}${swapTitle}${isoTitle}">${noteIndicator}${swapBadge}${display}${deptLabel}</td>`;
       }
     }
 
@@ -9627,6 +9636,118 @@ function renderDemandSummary() {
   `;
 }
 
+// ============================================================
+// 🚫 不可以「上一天放一天」:D / E / N 都一樣,上班日前後兩天都是休假就算。
+//   (N N o N N 這種「中間只休一天」可以,不算。)
+//   - 自動排班、休假補足、跳班補足做完後,會跑 tidyIsolatedWorkDays() 清掉這種班型;
+//     排不開的不硬改,留在班表上,格子有橘色虛線框 + 右下角橘色角標,由護理長自己排。
+//   - 規則檢查列為紅色違規。
+// ============================================================
+const _ISO_WORK = ['D', 'E', 'N', 'M'];
+function isIsolatedWorkDay(p, d, days) {
+  const row = state.schedule[p.id] || {};
+  const v = row[d];
+  if (v !== 'D' && v !== 'E' && v !== 'N') return false;
+  days = days || getDaysInMonth(state.month);
+  if (d >= days) return false;                                  // 月底最後一天:看不到下個月,不判
+  const prevWork = d === 1 ? (Number(p.prevMonthConsec) > 0) : _ISO_WORK.includes(row[d - 1]);
+  if (prevWork) return false;
+  return !_ISO_WORK.includes(row[d + 1]);
+}
+function _isoNeed(st, d) {
+  const D = state.rules.demand || {};
+  const dow = getDayOfWeek(state.month, d);
+  if (isHoliday(state.month, d) && D.holidaySameAsSunday) return (D.sunday || {})[st] || 0;
+  if (dow === 0) return (D.sunday || {})[st] || 0;
+  if (dow === 1) return (D.monday || {})[st] || 0;
+  return (D.weekday || {})[st] || 0;
+}
+function _isoCount(st, d) {
+  let c = 0;
+  state.staff.forEach(p => {
+    if (!isCountingForCapacity(p)) return;
+    if ((state.schedule[p.id] || {})[d] !== st) return;
+    const f = ((state.scheduleFlags || {})[p.id] || {})[d] || {};
+    if (f.marker === 'preceptor' || f.marker === 'trainee' || f.halfdayTime || f.leaveMarked) return;
+    c++;
+  });
+  return c;
+}
+// 清掉「上一天放一天」。只做不會讓人力變差的修法:
+//   A. 隔壁那天(同班別)正好缺人、這個人那天是一般休假 → 接成連兩天
+//   B. 當天那個班別人數超過需求 → 這一天改成休假
+//   其他 → 不動,留記號
+function tidyIsolatedWorkDays(label) {
+  const days = getDaysInMonth(state.month);
+  const maxConsec = (state.rules.limits && state.rules.limits.maxConsec) || 6;
+  let target = 0;
+  try { target = Math.round(computeOffTargets().targetDays) || 0; } catch (e) {}
+  const softRest = (pid, d) => {
+    const v = (state.schedule[pid] || {})[d];
+    if (!(v === 'o' || v === '' || v === undefined || v === null)) return false;   // OFF / off / V 不動
+    const f = ((state.scheduleFlags || {})[pid] || {})[d] || {};
+    return !(f.swapId || f.shiftChanged || f.leaveMarked || f.underline);
+  };
+  const restCount = (pid) => { const r = state.schedule[pid] || {}; let n = 0; for (let d = 1; d <= days; d++) if (['o', 'off', 'OFF', 'O'].includes(r[d])) n++; return n; };
+  const runLen = (row, d) => { let n = 1; for (let x = d - 1; x >= 1 && _ISO_WORK.includes(row[x]); x--) n++; for (let x = d + 1; x <= days && _ISO_WORK.includes(row[x]); x++) n++; return n; };
+  const out = { extended: [], rested: [], left: [] };
+  const people = state.staff.filter(p => p && p.name && isCountingForCapacity(p) && !p.dispatch);
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    people.forEach(p => {
+      const row = state.schedule[p.id] || (state.schedule[p.id] = {});
+      for (let d = 1; d < days; d++) {
+        if (!isIsolatedWorkDay(p, d, days)) continue;
+        const X = row[d];
+        const f0 = ((state.scheduleFlags || {})[p.id] || {})[d] || {};
+        if (f0.swapId || f0.shiftChanged || f0.halfdayTime || f0.marker) continue;      // 換班/調班/半日/帶教的格子不動
+        // A. 往後接一天
+        const tryExtend = (nd) => {
+          if (nd < 1 || nd > days || !softRest(p.id, nd)) return false;
+          if (_isoCount(X, nd) >= _isoNeed(X, nd)) return false;                        // 那天不缺人就不硬塞
+          if (target && restCount(p.id) - 1 < target) return false;                     // 不能害他休假不足
+          const before = row[nd - 1], after = row[nd + 1];
+          if (nd > d) {            // 接在後面:看再後一天
+            if (X !== 'N' && after === 'N') return false;
+            if (X === 'N' && _ISO_WORK.includes(after) && after !== 'N') return false;
+          } else {                 // 接在前面:看再前一天
+            if (X === 'N' && _ISO_WORK.includes(before) && before !== 'N') return false;
+            if (X !== 'N' && before === 'N') return false;
+          }
+          const keep = row[nd];
+          row[nd] = X;
+          if (runLen(row, nd) > maxConsec) { if (keep === undefined) delete row[nd]; else row[nd] = keep; return false; }
+          out.extended.push({ name: p.name, day: nd, shift: X, with: d });
+          return true;
+        };
+        if (tryExtend(d + 1) || tryExtend(d - 1)) { changed = true; continue; }
+        // B. 當天人數有多 → 改休
+        if (_isoCount(X, d) > _isoNeed(X, d)) {
+          row[d] = 'o';
+          out.rested.push({ name: p.name, day: d, shift: X });
+          changed = true;
+        }
+      }
+    });
+    if (!changed) break;
+  }
+  people.forEach(p => { for (let d = 1; d < days; d++) if (isIsolatedWorkDay(p, d, days)) out.left.push({ name: p.name, day: d, shift: state.schedule[p.id][d] }); });
+  if (out.extended.length || out.rested.length || out.left.length) {
+    const mm = Number(state.month.slice(5));
+    let html = `🚫 <b>${escapeHTML(label || '排班')}後檢查「上一天放一天」</b>`;
+    if (out.extended.length) html += `<br>✓ 接成連兩天 ${out.extended.length} 格`;
+    if (out.rested.length) html += `<br>✓ 人數有多、改成休假 ${out.rested.length} 格`;
+    if (out.left.length) {
+      html += `<br>⚠ <b>${out.left.length} 格排不開,留給你排</b>(班表上橘色虛線框):<br><span style="font-size:.82rem">`
+        + out.left.slice(0, 12).map(x => `${escapeHTML(x.name)} ${mm}/${x.day} ${x.shift}`).join('、')
+        + (out.left.length > 12 ? ` …等 ${out.left.length} 格(右欄「規則檢查」有完整清單)` : '') + '</span>';
+    }
+    try { if (typeof _swapToast === 'function') _swapToast(html, null, out.left.length ? 0 : 15000); } catch (e) {}
+  }
+  try { autoSaveScheduleLocal(); } catch (e) {}
+  return out;
+}
+
 function checkViolations() {
   const days = getDaysInMonth(state.month);
   const viols = [];
@@ -9738,19 +9859,13 @@ function checkViolations() {
         consec = 0;
       }
 
-      // ISOLATED N CHECK (NEW):
-      // Single N (N today, but neither yesterday nor tomorrow are N) is bad
-      // for body adjustment / circadian rhythm.
-      if (shift === 'N') {
-        const prevIsN = s[d-1] === 'N';
-        const nextIsN = s[d+1] === 'N';
-        if (!prevIsN && !nextIsN) {
-          viols.push({
-            level: 'warn',
-            title: `${p.name}: ${d}日孤立大夜`,
-            detail: '單獨一天大夜不利身體調整,建議連 ≥2 天'
-          });
-        }
+      // 🚫 上一天放一天(D/E/N 都算):前後兩天都沒上班
+      if (isCountingForCapacity(p) && isIsolatedWorkDay(p, d, days)) {
+        viols.push({
+          level: 'err',
+          title: `${p.name}: ${d}日孤立上班(${shift})`,
+          detail: '上一天放一天:這天前後都是休假。請接成連續上班,或改成休假。'
+        });
       }
 
       // Shift transition checks
@@ -14885,6 +15000,7 @@ function runShiftSwapFix() {
     }
   }
 
+  try { tidyIsolatedWorkDays('跳班補足'); } catch (e) { console.warn('[上一天放一天]', e); }
   renderTable();
 
   // Build comprehensive report
@@ -15197,6 +15313,7 @@ function doFairnessFix(target) {
     }
   });
 
+  try { tidyIsolatedWorkDays('休假補足'); } catch (e) { console.warn('[上一天放一天]', e); }
   renderTable();
   return report;
 }
@@ -17478,6 +17595,7 @@ function stage1FakeAlgorithm(clearMode) {
 }
 
 function finishAutoSchedule(result) {
+  try { tidyIsolatedWorkDays('自動排班'); renderTable(); } catch (e) { console.warn('[上一天放一天]', e); }
   $('auto-progress').style.display = 'none';
   $('auto-run-btn').disabled = false;
 
