@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-TW">
 <head>
-<!-- VIEW-VERSION: 2026-11-27-v18 (預約抽籤結果:下個月班表還沒公告也看得到) -->
+<!-- VIEW-VERSION: 2026-12-28-v19 (開啟仍顯示當月;下個月班表已公告時顯示提醒,一鍵切換) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="robots" content="noindex, nofollow">
@@ -1259,6 +1259,19 @@ body[data-schedule-type="aide"] .month-table td.col-name {
     <span style="font-size:1.2rem">›</span>
   </a>
 </div>
+<!-- 📢 下個月班表已公告的提醒(開啟時仍顯示當月,從這裡一鍵切到下個月) -->
+<div id="next-month-notice" style="display:none; margin:10px 0">
+  <button type="button" id="next-month-notice-btn" style="display:flex; align-items:center; gap:10px; width:100%; text-align:left; font-family:inherit; cursor:pointer;
+     background:linear-gradient(135deg,#1d4ed8 0%,#1e40af 100%); color:#fff; padding:12px 14px; border:0; border-radius:10px; box-shadow:0 2px 8px rgba(29,78,216,0.25)">
+    <span style="font-size:1.5rem">📢</span>
+    <span style="flex:1">
+      <span id="next-month-notice-title" style="display:block; font-weight:700; font-size:1rem">下個月班表已公告</span>
+      <span style="display:block; font-size:0.8rem; opacity:0.9">點我看下個月的班表</span>
+    </span>
+    <span style="font-size:1.2rem">›</span>
+  </button>
+</div>
+
 <div id="booking-entry" style="display:none; margin:10px 0">
   <a id="booking-entry-link" href="#" style="display:flex; align-items:center; gap:10px; text-decoration:none;
      background:linear-gradient(135deg,#0d9488 0%,#0f766e 100%); color:#fff; padding:12px 14px; border-radius:10px;
@@ -1462,6 +1475,29 @@ function showSwapEntry() {
 
 // 🌴 檢查護理長有沒有開放預約:看本月、下個月的 schedules/{月}/booking/open,
 //    兩個都開就顯示下個月(預約通常是給下個月用)
+// 📢 現在看的是「當月」而且下個月班表已公告 → 顯示提醒;切到其他月份就收起來
+async function checkNextMonthPublished() {
+  const box = document.getElementById('next-month-notice');
+  if (!box) return;
+  try {
+    const now = new Date();
+    const ym = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const cur = ym(now), next = ym(new Date(now.getFullYear(), now.getMonth() + 1, 1));
+    if (state.month !== cur) { box.style.display = 'none'; return; }
+    await initFirebase();
+    const { ref, get } = _fbHelpers;
+    const base = state.scheduleType === 'aide' ? 'aide-schedules' : 'schedules';
+    const type = state.scheduleType;
+    const snap = await get(ref(_fbDb, `${base}/${next}/meta/status`));
+    if (state.month !== cur || state.scheduleType !== type) return;      // 等資料時已經切走了
+    if (!(snap && snap.exists() && snap.val() === 'published')) { box.style.display = 'none'; return; }
+    const mm = parseInt(next.slice(5), 10);
+    document.getElementById('next-month-notice-title').textContent = `${mm} 月班表已公告`;
+    document.getElementById('next-month-notice-btn').onclick = () => { box.style.display = 'none'; loadData(next); };
+    box.style.display = 'block';
+  } catch (e) { box.style.display = 'none'; }
+}
+
 async function checkBookingOpen() {
   try {
     await initFirebase();
@@ -1677,7 +1713,7 @@ async function loadData(forceMonth) {
         // (班別顯示:o 一律寫 off,在下面各處用)
         // ★ 資料到了才知道有沒有公告 → 這時才決定換班入口要不要出現
         //   (以前只在剛進入、資料還沒載完時檢查一次,入口永遠是隱藏的)
-        setTimeout(() => { try { showSwapEntry(); } catch (e) {} try { loadBookingResult(); } catch (e) {} }, 0);
+        setTimeout(() => { try { showSwapEntry(); } catch (e) {} try { loadBookingResult(); } catch (e) {} try { checkNextMonthPublished(); } catch (e) {} }, 0);
 
         // === 排序保險:HN 最上 → D/E/N → 半日墊底 ===
         // ★ 只對護理師班表生效。技助班表是按職類(技→助含工讀→事)+ 護理長手動編的
