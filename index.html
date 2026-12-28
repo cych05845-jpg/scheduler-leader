@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v66 (浮動畫筆工具列換螢幕後不會跑到畫面外) -->
+<!-- VERSION: 2026-12-28-v67 (右欄新增「能力配置」:每班 Leader/檢傷/CPR/兒科人數與只能上治療區人數,不符門檻提醒) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -1819,6 +1819,19 @@ td.cell.viol-consec { outline: 2px dashed var(--err); outline-offset: -2px; }
           本來是預約假(off),被改成上班的格子。可一鍵還原。
         </div>
         <div id="displaced-list" style="max-height: 320px; overflow-y: auto"></div>
+      </div>
+    </div>
+
+    <!-- 🧩 能力配置(每班 Leader/檢傷/CPR/P 人數、只能上治療區的人數) -->
+    <div class="section side-collapsible" id="sec-capmix" data-default="closed">
+      <h3 style="cursor: pointer; user-select: none" onclick="toggleSidePanelSection('sec-capmix')">
+        <span class="side-arrow">▶</span> 🧩 能力配置 <span id="capmix-count" style="font-weight: 600"></span>
+      </h3>
+      <div class="side-collapsible-body" style="display: none">
+        <div style="font-size: 0.82rem; color: var(--ink-mute); margin-bottom: 0.4rem">
+          每班「能當 Leader / 能檢傷 / 能上 CPR / 能上兒科」各有幾人,以及每班只能上治療區+留觀區的人數。不符門檻會列在下面。
+        </div>
+        <div id="capmix-body"></div>
       </div>
     </div>
 
@@ -9244,6 +9257,7 @@ function renderSidePanel() {
 
   // Demand summary
   renderDemandSummary();
+  try { renderCapMix(); } catch (e) { console.warn('[能力配置]', e); }
 
   // Month overview (只計入有戰力的人:排除新進、實習、半日、留停等)
   let totalD = 0, totalE = 0, totalN = 0, totalO = 0, totalEmpty = 0;
@@ -9397,6 +9411,165 @@ function renderFairness() {
 function setFairFilter(val) {
   state.fairnessFilter = val;
   renderFairness();
+}
+
+// ============================================================
+// 🧩 能力配置統計:每班 Leader / 檢傷 / CPR / 兒科 各幾人、當天「只能上治療區+留觀區」幾人
+//   能力是累進的(basic → P → cpr → tri → lead),所以「能檢傷」= 檢傷 + Leader 階段的人。
+//   門檻存在 state.rules.capCheck,可在畫面上改。
+// ============================================================
+const CAPMIX_KEYS = ['lead', 'tri', 'cpr', 'P'];
+const CAPMIX_LABEL = { lead: 'Leader', tri: '檢傷', cpr: 'CPR', P: '兒科' };
+const CAPMIX_RANK = { basic: 0, P: 1, cpr: 2, tri: 3, lead: 4 };
+// 預設門檻 = 排科站位需要的人數累加(D/E:L1+T1+PT1+CPR2+P1;N:L1+T1+PT1+CPR1+P1)
+const CAPMIX_DEFAULT = {
+  D: { lead: 1, tri: 3, cpr: 5, P: 6 },
+  E: { lead: 1, tri: 3, cpr: 5, P: 6 },
+  N: { lead: 1, tri: 3, cpr: 4, P: 5 },
+  basicMax: 6,    // 同一班只能上治療區+留觀區的人,最多幾位(7 位以上就提醒)
+};
+function getCapCheck() {
+  const saved = (state.rules && state.rules.capCheck) || {};
+  const out = { basicMax: Number.isFinite(saved.basicMax) ? saved.basicMax : CAPMIX_DEFAULT.basicMax };
+  ['D', 'E', 'N'].forEach(sh => {
+    out[sh] = {};
+    CAPMIX_KEYS.forEach(k => {
+      const v = saved[sh] && saved[sh][k];
+      out[sh][k] = Number.isFinite(v) ? v : CAPMIX_DEFAULT[sh][k];
+    });
+  });
+  return out;
+}
+function setCapCheck(sh, key, val) {
+  const v = Math.max(0, parseInt(val, 10) || 0);
+  if (!state.rules) state.rules = {};
+  const cur = getCapCheck();
+  if (sh === 'basicMax') cur.basicMax = v; else cur[sh][key] = v;
+  state.rules.capCheck = cur;
+  try { if (typeof saveRulesLocal === 'function') saveRulesLocal(); } catch (e) {}
+  try { autoSaveScheduleLocal(); } catch (e) {}
+  window._capmixCfgOpen = true;
+  renderCapMix();
+}
+function resetCapCheck() {
+  if (state.rules) delete state.rules.capCheck;
+  try { autoSaveScheduleLocal(); } catch (e) {}
+  window._capmixCfgOpen = true;
+  renderCapMix();
+}
+function _capPeakRank(p) {
+  let r = -1;
+  (Array.isArray(p.capabilities) ? p.capabilities : []).forEach(c => { if (CAPMIX_RANK[c] !== undefined && CAPMIX_RANK[c] > r) r = CAPMIX_RANK[c]; });
+  if (p.peakStage && CAPMIX_RANK[p.peakStage] !== undefined && CAPMIX_RANK[p.peakStage] > r) r = CAPMIX_RANK[p.peakStage];
+  return r;   // -1 = 還沒設能力(新進帶人中)
+}
+function computeCapMix() {
+  const days = getDaysInMonth(state.month);
+  const [y, m] = state.month.split('-').map(Number);
+  const rows = [];
+  const people = (state.staff || []).filter(p => p && p.name && isCountingForCapacity(p)).map(p => ({ p, rank: _capPeakRank(p) }));
+  for (let d = 1; d <= days; d++) {
+    const row = { day: d, dow: new Date(y, m - 1, d).getDay(), D: null, E: null, N: null, basic: [] };
+    ['D', 'E', 'N'].forEach(sh => { row[sh] = { total: 0, lead: 0, tri: 0, cpr: 0, P: 0, basic: 0 }; });
+    let any = false;
+    people.forEach(({ p, rank }) => {
+      const v = String((state.schedule[p.id] || {})[d] || '').replace(/'/g, '').split('/')[0];
+      if (!row[v] || v === 'basic') return;
+      if (!['D', 'E', 'N'].includes(v)) return;
+      const f = ((state.scheduleFlags || {})[p.id] || {})[d];
+      if (f && f.leaveMarked) return;
+      any = true;
+      const c = row[v];
+      c.total++;
+      CAPMIX_KEYS.forEach(k => { if (rank >= CAPMIX_RANK[k]) c[k]++; });
+      if (rank === 0) { c.basic++; row.basic.push(p.name + '(' + v + ')'); }
+    });
+    row.any = any;
+    rows.push(row);
+  }
+  return rows;
+}
+function renderCapMix() {
+  const body = document.getElementById('capmix-body');
+  const badge = document.getElementById('capmix-count');
+  if (!body) return;
+  const cfg = getCapCheck();
+  const rows = computeCapMix();
+  const mm = Number(state.month.slice(5));
+  const dowN = ['日', '一', '二', '三', '四', '五', '六'];
+  const problems = [];
+  rows.forEach(r => {
+    if (!r.any) return;
+    const lacks = [];
+    ['D', 'E', 'N'].forEach(sh => {
+      if (!r[sh].total) return;
+      const miss = CAPMIX_KEYS.filter(k => r[sh][k] < cfg[sh][k]).map(k => `${CAPMIX_LABEL[k]} ${r[sh][k]}/${cfg[sh][k]}`);
+      if (miss.length) lacks.push(`<b>${sh}</b> ${miss.join('、')}`);
+    });
+    const over = ['D', 'E', 'N'].filter(sh => r[sh].basic > cfg.basicMax);
+    const tooMany = over.length > 0;
+    if (lacks.length || tooMany) problems.push({ r, lacks, tooMany, over });
+  });
+  if (badge) {
+    badge.textContent = problems.length ? `(${problems.length} 天要注意)` : '';
+    badge.style.color = problems.length ? '#b91c1c' : '#166534';
+  }
+  let html = '';
+  if (!rows.some(r => r.any)) {
+    body.innerHTML = '<div style="color:var(--ink-mute);font-size:.85rem">班表還沒有排 D/E/N,排了之後這裡會自動統計。</div>';
+    return;
+  }
+  // --- 要注意的日子 ---
+  if (problems.length) {
+    html += `<div style="max-height:260px;overflow-y:auto;border:1px solid #fecaca;border-radius:6px;background:#fff5f5;padding:6px 8px;font-size:.84rem;line-height:1.55">`;
+    problems.forEach(({ r, lacks, tooMany, over }) => {
+      html += `<div style="padding:3px 0;border-bottom:1px dashed #fecaca"><span style="font-weight:700;color:${r.dow === 0 || r.dow === 6 ? '#b91c1c' : '#1f2937'}">${mm}/${r.day}(${dowN[r.dow]})</span> `;
+      if (lacks.length) html += lacks.join(' | ');
+      if (tooMany) over.forEach((sh, i) => {
+        const names = r.basic.filter(n => n.endsWith('(' + sh + ')')).map(n => n.replace(/\([DEN]\)$/, ''));
+        html += `${lacks.length || i ? '<br>' : ''}<span style="color:#9a3412">🐣 <b>${sh}</b> 班只能上治療區+留觀區 <b>${r[sh].basic}</b> 人(上限 ${cfg.basicMax}):${names.map(escapeHTML).join('、')}</span>`;
+      });
+      html += `</div>`;
+    });
+    html += `</div>`;
+  } else {
+    html += `<div style="background:#dcfce7;border:1px solid #86efac;border-radius:6px;padding:6px 10px;font-size:.86rem;color:#166534">✓ 每班的能力配置都達到門檻,也沒有哪一班超過 ${cfg.basicMax} 位只能上治療區的人。</div>`;
+  }
+  // --- 完整表 ---
+  const cell = (r, sh, k) => {
+    const c = r[sh];
+    if (!c.total) return '<td style="color:#cbd5e1">·</td>';
+    const low = c[k] < cfg[sh][k];
+    return `<td style="${low ? 'background:#fee2e2;color:#b91c1c;font-weight:700' : ''}">${c[k]}</td>`;
+  };
+  html += `<details style="margin-top:8px" ${window._capmixTableOpen ? 'open' : ''} ontoggle="window._capmixTableOpen=this.open"><summary style="cursor:pointer;font-size:.86rem;font-weight:600">📊 整月明細表</summary>
+    <div style="overflow-x:auto;max-height:420px;overflow-y:auto;margin-top:4px">
+    <table style="border-collapse:collapse;font-size:.76rem;text-align:center;white-space:nowrap;font-variant-numeric:tabular-nums">
+    <thead style="position:sticky;top:0;background:#f8fafc"><tr><th rowspan="2" style="padding:2px 5px">日</th>
+      ${['D', 'E', 'N'].map(sh => `<th colspan="5" style="border-left:2px solid #cbd5e1;padding:2px 4px">${sh}</th>`).join('')}</tr>
+      <tr>${['D', 'E', 'N'].map(() => `<th style="border-left:2px solid #cbd5e1;padding:1px 3px" title="能當 Leader">L</th><th style="padding:1px 3px" title="能檢傷">檢</th><th style="padding:1px 3px" title="能上 CPR">C</th><th style="padding:1px 3px" title="能上兒科">P</th><th style="padding:1px 3px" title="只能上治療區+留觀區的人數">🐣</th>`).join('')}</tr></thead><tbody>`;
+  rows.forEach(r => {
+    const wk = r.dow === 0 || r.dow === 6;
+    html += `<tr style="border-top:1px solid #e5e7eb"><td style="padding:1px 5px;${wk ? 'color:#b91c1c;font-weight:700' : ''}">${r.day}${dowN[r.dow]}</td>`;
+    ['D', 'E', 'N'].forEach(sh => {
+      html += CAPMIX_KEYS.map((k, i) => cell(r, sh, k).replace('<td style="', `<td style="${i === 0 ? 'border-left:2px solid #cbd5e1;' : ''}padding:1px 4px;`)).join('');
+      const ov = r[sh].basic > cfg.basicMax;
+      const names = r.basic.filter(n => n.endsWith('(' + sh + ')')).map(n => n.replace(/\([DEN]\)$/, ''));
+      html += `<td style="padding:1px 4px;${ov ? 'background:#ffedd5;color:#9a3412;font-weight:700' : 'color:#64748b'}" title="${escapeHTML(names.join('、'))}">${r[sh].total ? r[sh].basic : '·'}</td>`;
+    });
+    html += `</tr>`;
+  });
+  html += `</tbody></table></div>
+    <div style="font-size:.76rem;color:var(--ink-mute);margin-top:3px">紅底 = 低於門檻。🐣 欄滑鼠移上去可看是哪幾位。不算人力的人(新進帶人中、半日、實習等)不列入。</div></details>`;
+  // --- 門檻設定 ---
+  const inp = (sh, k) => `<input type="number" min="0" max="30" value="${cfg[sh][k]}" onchange="setCapCheck('${sh}','${k}',this.value)" style="width:42px;padding:1px 3px;text-align:center">`;
+  html += `<details style="margin-top:6px" ${window._capmixCfgOpen ? 'open' : ''} ontoggle="window._capmixCfgOpen=this.open"><summary style="cursor:pointer;font-size:.86rem;font-weight:600">⚙ 門檻設定</summary>
+    <table style="font-size:.8rem;margin-top:4px;text-align:center"><tr><th></th>${CAPMIX_KEYS.map(k => `<th style="padding:0 4px">${CAPMIX_LABEL[k]}</th>`).join('')}</tr>
+    ${['D', 'E', 'N'].map(sh => `<tr><td style="font-weight:700;padding-right:6px">${sh} 至少</td>${CAPMIX_KEYS.map(k => `<td>${inp(sh, k)}</td>`).join('')}</tr>`).join('')}</table>
+    <div style="font-size:.8rem;margin-top:4px">同一班只能上治療區+留觀區的人,最多 <input type="number" min="0" max="30" value="${cfg.basicMax}" onchange="setCapCheck('basicMax','',this.value)" style="width:42px;padding:1px 3px;text-align:center"> 位
+      <button onclick="resetCapCheck()" style="margin-left:8px;padding:1px 8px;font-size:.78rem">恢復預設</button></div>
+    <div style="font-size:.76rem;color:var(--ink-mute);margin-top:3px">人數是「具備這項能力的人」,能力高的也算進低階(Leader 也算能檢傷、能 CPR、能兒科)。預設值是照排科站位推算的,請依你的標準調整。</div></details>`;
+  body.innerHTML = html;
 }
 
 function renderDemandSummary() {
