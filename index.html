@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v71 (不可上一天放一天:自動排班/休假補足/跳班補足後自動清理,排不開的橘框標記;規則檢查列紅色) -->
+<!-- VERSION: 2026-12-28-v72 (班表上方新增排班步驟提示列:自動判斷進度、提示下一步) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -647,6 +647,21 @@ td.shift-empty { background: #fff; color: #ccc; }
 /* 🔄 換過班的格子:框 + 右上角小三角(紫=換班申請、紅=leader 調班),不佔字 */
 td.cell-swap-req { box-shadow: inset 0 0 0 2px #7c3aed; position: relative; }
 td.cell-swap-leader { box-shadow: inset 0 0 0 2px #dc2626; position: relative; }
+/* 🧭 排班步驟提示列 */
+#guide-bar { background:#f6f8fb; border-bottom:1px solid #dfe5ee; padding:8px 1.2rem; font-size:.9rem; line-height:1.5; }
+#guide-bar .g-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+#guide-bar .g-steps { display:flex; align-items:center; gap:4px; flex-wrap:wrap; flex:1; min-width:0; }
+#guide-bar .g-step { border:1px solid #cfd8e3; background:#fff; color:#64748b; border-radius:999px; padding:2px 11px; font-size:.84rem; cursor:pointer; white-space:nowrap; font-family:inherit; }
+#guide-bar .g-step.done { background:#e7f6ec; border-color:#a7dcb8; color:#17663a; }
+#guide-bar .g-step.cur { background:#1e4a7a; border-color:#1e4a7a; color:#fff; font-weight:700; }
+#guide-bar .g-step.warn { background:#fff4e0; border-color:#f3c57a; color:#8a5300; }
+#guide-bar .g-arrow { color:#b6c0cd; font-size:.8rem; }
+#guide-bar .g-next { margin-top:6px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; background:#fff; border:1px solid #dfe5ee; border-left:4px solid #1e4a7a; border-radius:6px; padding:6px 10px; }
+#guide-bar .g-next.allok { border-left-color:#17663a; }
+#guide-bar .g-go { padding:4px 14px; background:#1e4a7a; color:#fff; border:0; border-radius:6px; font-weight:700; cursor:pointer; font-family:inherit; font-size:.86rem; }
+#guide-bar .g-mini { padding:2px 9px; background:transparent; border:1px solid #cfd8e3; color:#64748b; border-radius:6px; cursor:pointer; font-size:.8rem; font-family:inherit; }
+.guide-flash { animation: guideFlash 1.2s ease 2; }
+@keyframes guideFlash { 0%,100% { box-shadow:0 0 0 0 rgba(30,74,122,0); } 50% { box-shadow:0 0 0 6px rgba(30,74,122,.45); } }
 /* 🚫 上一天放一天:橘色虛線框 + 右下角橘色角標 */
 td.cell-iso { outline: 2px dashed #ea580c; outline-offset: -3px; background-image: linear-gradient(to top left, #ea580c 0, #ea580c 7px, transparent 7px) !important; background-repeat: no-repeat; }
 td.cell-swap-req::before, td.cell-swap-leader::before {
@@ -1425,6 +1440,9 @@ td.cell.viol-consec { outline: 2px dashed var(--err); outline-offset: -2px; }
   <button id="status-assign-btn" onclick="openAssignments()" style="padding: 4px 12px; font-size: 0.88rem; background: white; border: 1px solid #1e4a7a; color: #1e4a7a; border-radius: 4px; cursor: pointer; display: none">📅 排班分配</button>
   <button id="status-edit-btn" onclick="openMonthlyStatusEdit()" style="padding: 4px 12px; font-size: 0.88rem; background: white; border: 1px solid #c23b22; color: #c23b22; border-radius: 4px; cursor: pointer; display: none">📝 修改</button>
 </div>
+
+<!-- 🧭 排班步驟提示:依班表實際狀態判斷做到哪一步,把下一步亮起來 -->
+<div id="guide-bar" style="display:none"></div>
 
 <!-- Monthly Status Edit Modal -->
 <div class="modal-backdrop" id="monthly-status-modal">
@@ -9304,6 +9322,7 @@ function renderSidePanel() {
   // Demand summary
   renderDemandSummary();
   try { renderCapMix(); } catch (e) { console.warn('[能力配置]', e); }
+  try { scheduleGuideRefresh(); } catch (e) {}
 
   // Month overview (只計入有戰力的人:排除新進、實習、半日、留停等)
   let totalD = 0, totalE = 0, totalN = 0, totalO = 0, totalEmpty = 0;
@@ -9747,6 +9766,172 @@ function tidyIsolatedWorkDays(label) {
   try { autoSaveScheduleLocal(); } catch (e) {}
   return out;
 }
+
+// ============================================================
+// 🧭 排班步驟提示列
+//   每一步「做完了沒」都是從班表和雲端的實際狀態算出來的,不用手動勾。
+//   第一個還沒完成的步驟會亮起來,下面一行寫下一步要做什麼,並附一顆直接去做的按鈕。
+// ============================================================
+const _guide = { cloud: {}, cloudAt: 0, cloudMonth: '', timer: null, steps: [] };
+function _guideCollapsed() { try { return localStorage.getItem('guideBarCollapsed') === '1'; } catch (e) { return false; } }
+function toggleGuideBar() { try { localStorage.setItem('guideBarCollapsed', _guideCollapsed() ? '0' : '1'); } catch (e) {} renderGuideBar(); }
+async function _guideRefreshCloud(force) {
+  const m = state.month;
+  if (!m || !getAuthToken()) return;
+  if (!force && _guide.cloudMonth === m && Date.now() - _guide.cloudAt < 45000) return;
+  _guide.cloudMonth = m; _guide.cloudAt = Date.now();
+  try {
+    await ensureFirebase();
+    const { ref, get } = window._fbHelpers;
+    const mk = m.replace(/[.#$\[\]/]/g, '_');
+    const [meta, bOpen, bRes, fbAt] = await Promise.all([
+      get(ref(_firebaseDb, `schedules/${mk}/meta`)), get(ref(_firebaseDb, `schedules/${mk}/booking/open`)),
+      get(ref(_firebaseDb, `schedules/${mk}/booking/result/appliedAt`)), get(ref(_firebaseDb, `schedules/${mk}/fullBackup/savedAt`)),
+    ]);
+    if (state.month !== m) return;
+    _guide.cloud = {
+      month: m, loaded: true,
+      exists: meta.exists() || fbAt.exists(), saved: fbAt.exists(),
+      status: meta.exists() ? ((meta.val() || {}).status || '') : '',
+      bookingOpen: bOpen.exists() && bOpen.val() === true,
+      lotteryApplied: bRes.exists() && !!bRes.val(),
+    };
+    renderGuideBar();
+  } catch (e) { /* 離線時只用本機資料判斷 */ }
+}
+function computeGuideSteps() {
+  const days = getDaysInMonth(state.month);
+  const year = String(state.month).slice(0, 4);
+  const cap = (state.staff || []).filter(p => p && p.name && isCountingForCapacity(p));
+  const c = (_guide.cloud && _guide.cloud.month === state.month) ? _guide.cloud : {};
+  let work = 0, off = 0, booked = 0;
+  cap.forEach(p => { const r = state.schedule[p.id] || {}; for (let d = 1; d <= days; d++) { const v = r[d]; if (v === 'D' || v === 'E' || v === 'N') work++; else if (v === 'o') off++; else if (v === 'OFF' || v === 'off') booked++; } });
+  const scheduled = cap.length > 0 && work >= cap.length * days * 0.3;
+  let viols = [];
+  try { viols = scheduled ? checkViolations() : []; } catch (e) {}
+  const errs = viols.filter(v => v.level === 'err');
+  const short = errs.filter(v => /班缺 \d+ 人/.test(v.title)).length;
+  const iso = errs.filter(v => /孤立上班/.test(v.title)).length;
+  const otherErr = errs.length - short - iso;
+  let lacking = 0, floor = 0;
+  try {
+    floor = Math.floor(computeOffTargets().floorDays || 0);
+    cap.forEach(p => {
+      if ((p.note && /夜護|病假|離職|實習/.test(p.note)) || p.level === '半日' || p.level === 'HN') return;
+      const r = state.schedule[p.id] || {}; let n = 0;
+      for (let d = 1; d <= days; d++) if (['OFF', 'off', 'o', 'O'].includes(r[d])) n++;
+      if (n < floor) lacking++;
+    });
+  } catch (e) {}
+  let capBad = 0;
+  try { if (scheduled) { const cfg = getCapCheck(); computeCapMix().forEach(r => { if (!r.any) return; if (['D', 'E', 'N'].some(sh => r[sh].total && (CAPMIX_KEYS.some(k => r[sh][k] < cfg[sh][k]) || r[sh].basic > cfg.basicMax))) capBad++; }); } } catch (e) {}
+  const ann = (localStorage.getItem(`scheduleAnnouncement.${state.month}`) || '').trim();
+  const mm = Number(String(state.month).slice(5));
+  const steps = [];
+  // 0. 開始前的設定(有缺才出現)
+  const miss = [];
+  if (!((state.rules && state.rules.holidays) || []).some(h => String(h.date || '').slice(0, 4) === year)) miss.push(`${year} 年國定假日還沒設定`);
+  if (!state.staff || !state.staff.length) miss.push('還沒有人員名單');
+  else if (!cap.length) miss.push('人員都還沒設定能力階段(沒設就不算人力)');
+  const Dm = (state.rules && state.rules.demand) || {};
+  if (!Dm.weekday || !(Dm.weekday.D > 0)) miss.push('每日人力需求還沒設定');
+  if (miss.length) steps.push({ id: 'setup', label: '開始前設定', done: false, tip: '排班前要先補齊:' + miss.join('、') + '。', btn: '開啟規則設定', go: () => openRulesModal() });
+  // 1. 建立月份並存雲端
+  steps.push({ id: 'cloud', label: '存到雲端', done: !!c.saved, unknown: !c.loaded,
+    tip: `${mm} 月班表還沒存到雲端。先存一次,事務員才能開放預約、抽籤結果才有地方寫,同仁也才看得到。`, btn: '☁ 存到雲端', go: () => saveScheduleToCloud(state.month).then(() => _guideRefreshCloud(true)) });
+  // 2. 預假
+  const bookingDone = !!c.lotteryApplied || booked > 0;
+  steps.push({ id: 'booking', label: '預假', done: bookingDone && !c.bookingOpen, warn: !!c.bookingOpen,
+    tip: c.bookingOpen ? `${mm} 月預約還在開放中,等截止、抽完籤(事務員會直接寫進班表)再排班。`
+      : `班表上還沒有預假。如果這個月有開放預約,先完成抽籤並帶入;沒有預假可以直接跳到下一步。`,
+    btn: '🌴 預約假期', go: () => openBookingModal(), optional: true });
+  // 3. 自動排班
+  steps.push({ id: 'auto', label: '自動排班', done: scheduled,
+    tip: (bookingDone ? `預假已在班表上(${booked} 格)。` : '') + '按「自動排班」讓系統先排出 D/E/N 的初稿。', btn: '⚡ 自動排班', go: () => openAutoModal() });
+  // 4. 休假補足
+  steps.push({ id: 'rest', label: '休假補足', done: scheduled && lacking === 0, needs: 'auto',
+    tip: `還有 ${lacking} 位休假不到基本天數(${floor} 天)。按「休假補足」讓系統補上。`, btn: '休假補足', go: () => runFairnessFix() });
+  // 5. 跳班補足
+  steps.push({ id: 'fill', label: '跳班補足', done: scheduled && short === 0, needs: 'auto',
+    tip: `還有 ${short} 個班別缺人。按「跳班補足」從人多的班調人過來。`, btn: '跳班補足', go: () => runShiftSwapFix() });
+  // 6. 檢查
+  const chk = [];
+  if (otherErr) chk.push(`紅色違規 ${otherErr} 項`);
+  if (iso) chk.push(`上一天放一天 ${iso} 格(橘色虛線框)`);
+  if (capBad) chk.push(`能力配置 ${capBad} 天要注意`);
+  steps.push({ id: 'check', label: '檢查', done: scheduled && otherErr === 0 && iso === 0, needs: 'auto', note: capBad ? `能力配置 ${capBad} 天要注意` : '',
+    tip: `公告前請處理:${chk.join('、') || '—'}。清單在右欄「規則檢查」和「能力配置」。`, btn: '看規則檢查', go: () => { _guideOpenSide('sec-viol'); if (capBad) _guideOpenSide('sec-capmix'); } });
+  // 7. 公告
+  const published = c.status === 'published';
+  steps.push({ id: 'publish', label: '公告', done: published && !!ann, needs: 'auto',
+    tip: !ann ? `公告說明還是空的。先在右欄「📢 公告說明」寫好並儲存,再公告給同仁。`
+      : `都準備好了,按「📢 公告給同仁」。公告後再修改,存檔就會自動更新。`,
+    btn: !ann ? '寫公告說明' : '📢 公告給同仁', go: () => { if (!ann) _guideOpenSide('sec-announce'); else openPublishViewModal(); } });
+  return steps;
+}
+function _guideOpenSide(id) {
+  try {
+    const sp = document.getElementById('side-panel');
+    if (sp && sp.classList.contains('collapsed') && typeof toggleSidePanelCollapse === 'function') toggleSidePanelCollapse();
+    toggleSidePanelSection(id, true);
+    const el = document.getElementById(id);
+    if (el) { el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); el.classList.remove('guide-flash'); void el.offsetWidth; el.classList.add('guide-flash'); }
+  } catch (e) {}
+}
+function guideGo(i) { const st = _guide.steps[i]; if (st && st.go) { try { st.go(); } catch (e) { console.warn('[步驟提示]', e); } } }
+function renderGuideBar() {
+  const bar = document.getElementById('guide-bar');
+  if (!bar) return;
+  let logged = false;
+  try { logged = !!getAuthToken(); } catch (e) {}
+  if (!logged || !state.month) { bar.style.display = 'none'; return; }
+  bar.style.display = 'block';
+  let steps = [];
+  try { steps = computeGuideSteps(); } catch (e) { console.warn('[步驟提示]', e); bar.style.display = 'none'; return; }
+  _guide.steps = steps;
+  // 目前這一步 = 第一個還沒完成的(「預假」沒有也可以跳過:班表已經排了就不擋)
+  const autoDone = (steps.find(x => x.id === 'auto') || {}).done;
+  let cur = steps.findIndex(x => !x.done && !(x.unknown) && !(x.optional && autoDone));
+  const mm = Number(String(state.month).slice(5));
+  const allDone = cur === -1;
+  const chips = steps.map((x, i) => {
+    const cls = x.done ? 'done' : (i === cur ? 'cur' : (x.warn ? 'warn' : ''));
+    const mark = x.done ? '✓ ' : (i === cur ? '▶ ' : '');
+    return `<button class="g-step ${cls}" onclick="guideGo(${i})" title="${escapeHTML(x.done ? '已完成(點一下可再開啟)' : x.tip)}">${mark}${escapeHTML(x.label)}</button>`;
+  }).join('<span class="g-arrow">→</span>');
+  const collapsed = _guideCollapsed();
+  let html = `<div class="g-head"><b style="color:#1e4a7a;white-space:nowrap">🧭 ${mm} 月排班進度</b><div class="g-steps">${chips}</div>
+    <button class="g-mini" onclick="toggleGuideBar()">${collapsed ? '展開提示' : '收起'}</button></div>`;
+  if (!collapsed) {
+    if (allDone) {
+      const note = steps.map(x => x.note).filter(Boolean).join('、');
+      html += `<div class="g-next allok">✅ <span>${mm} 月班表已完成並公告。之後修改班表,存檔就會自動更新給同仁。${note ? '<br><span style="color:#8a5300">提醒:' + escapeHTML(note) + '</span>' : ''}</span></div>`;
+    } else {
+      const x = steps[cur];
+      html += `<div class="g-next"><span style="flex:1;min-width:220px"><b>下一步:${escapeHTML(x.label)}</b> — ${escapeHTML(x.tip)}</span>
+        <button class="g-go" onclick="guideGo(${cur})">${escapeHTML(x.btn)}</button>
+        ${x.optional ? `<span style="color:#64748b;font-size:.82rem">這個月沒有預假就直接做下一步</span>` : ''}</div>`;
+    }
+  }
+  bar.innerHTML = html;
+}
+// 班表一有變動就重算(合併 400ms 內的多次重繪);雲端狀態每 45 秒更新一次
+function scheduleGuideRefresh() {
+  clearTimeout(_guide.timer);
+  _guide.timer = setTimeout(() => { try { renderGuideBar(); _guideRefreshCloud(false); } catch (e) {} }, 400);
+}
+setInterval(() => { try { if (state && state.month) { if (_guide.cloudMonth !== state.month) _guide.cloud = {}; _guideRefreshCloud(false); renderGuideBar(); } } catch (e) {} }, 15000);
+window.addEventListener('load', () => setTimeout(scheduleGuideRefresh, 3000));
+// 預約還開放中、或還沒抽籤就要自動排班 → 先提醒
+(function guardAutoBeforeBooking() {
+  const orig = window.openAutoModal;
+  if (typeof orig !== 'function') return;
+  window.openAutoModal = function () {
+    const c = (_guide.cloud && _guide.cloud.month === state.month) ? _guide.cloud : {};
+    if (c.bookingOpen && !confirm(`${Number(state.month.slice(5))} 月的預約假期還在開放中,還沒抽籤。\n\n現在排班的話,之後抽中的預假可能會跟已排的班衝突。\n\n確定要現在自動排班嗎?`)) return;
+    return orig.apply(this, arguments);
+  };
+})();
 
 function checkViolations() {
   const days = getDaysInMonth(state.month);
