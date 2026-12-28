@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v75 (規則檢查再精簡:大夜次數上限、排到非能力班不再提醒) -->
+<!-- VERSION: 2026-12-28-v76 (公式估算休假天數改準:只算有算人力的人、扣特休/行政班/公假、每日需求與缺人檢查一致) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -10170,12 +10170,30 @@ function computeOffTargets() {
   const nOtherExcludingHol = nOther - nHolidayNonWeekend;
   const nSunLike = nSun + nSat + nHolidayNonWeekend;
 
-  let formulaDays = 0;
-  if (p > 0) {
-    formulaDays = (nOtherExcludingHol * (p - dailyDemandOther)
-                 + nSunLike * (p - dailyDemandSun)
-                 + nMon * (p - dailyDemandMon)) / p;
-  }
+  // 公式估算(2026-12-28 改):只算「有算人力」的人,扣掉當天不能排 D/E/N 的人次(特休、行政班、公假等、
+  // 留停/離職生效日、帶教/未獨立/半日時段/劃假的格子),每天需求跟「班別缺人」檢查用同一套。
+  //   可休人次 = Σ每天(當天可排班人數 − 當天 D+E+N 需求);每人可休 = 可休人次 ÷ 人數
+  let formulaDays = 0, formulaPeople = 0, formulaLost = 0;
+  try {
+    const pool = eligible.filter(x => isCountingForCapacity(x));
+    formulaPeople = pool.length;
+    const REST = ['OFF', 'off', 'o', 'O'], SHIFT = ['D', 'E', 'N'];
+    let spare = 0;
+    for (let d = 1; d <= days; d++) {
+      let avail = 0;
+      pool.forEach(x => {
+        let ok = true;
+        try { ok = isPersonAvailable(x, state.month, d).available; } catch (e) {}
+        const v = (state.schedule[x.id] || {})[d];
+        const f = ((state.scheduleFlags || {})[x.id] || {})[d] || {};
+        if (ok && v && !REST.includes(v) && !SHIFT.includes(v)) ok = false;                 // 特休 V、行政 M、公假等
+        if (ok && SHIFT.includes(v) && (f.marker === 'preceptor' || f.marker === 'trainee' || f.halfdayTime || f.leaveMarked)) ok = false;
+        if (ok) avail++; else formulaLost++;
+      });
+      spare += avail - (_isoNeed('D', d) + _isoNeed('E', d) + _isoNeed('N', d));
+    }
+    if (formulaPeople > 0) formulaDays = spare / formulaPeople;
+  } catch (e) { console.warn('[公式估算]', e); }
 
   // Manual override (set by user in rules or by fairness-fix auto-tuning)
   const monthlyOverride = (state.rules && state.rules.monthlyTargetOverride && state.rules.monthlyTargetOverride[state.month])
@@ -10196,7 +10214,7 @@ function computeOffTargets() {
   return {
     p, days,
     nSat, nSun, nMon, nOther, nHolidayNonWeekend,
-    floorDays, formulaDays, targetDays, understaffed, manualOverride,
+    floorDays, formulaDays, formulaPeople, formulaLost, targetDays, understaffed, manualOverride,
     demandSun: dailyDemandSun,
     demandMon: dailyDemandMon,
     demandOther: dailyDemandOther,
@@ -10235,6 +10253,7 @@ function renderOffCalculator() {
         ? '<div style="font-size: 0.82rem; color: var(--err); font-weight: 700">⚠ 人力不足!無法保證基本天數</div>'
         : '<div style="font-size: 0.82rem; color: var(--ink-mute)">人力充足,可達基本天數以上</div>'
       }
+      <div style="font-size: 0.78rem; color: var(--ink-mute); margin-top: 3px">以算人力的 ${t.formulaPeople} 人計算,已扣特休/行政班/公假等 ${t.formulaLost} 人次。<br>=(每天可排班人數 − 當天 D+E+N 需求)整月加總 ÷ 人數</div>
     </div>
   `;
 }
