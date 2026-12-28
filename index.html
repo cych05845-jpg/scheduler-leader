@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v67 (右欄新增「能力配置」:每班 Leader/檢傷/CPR/兒科人數與只能上治療區人數,不符門檻提醒) -->
+<!-- VERSION: 2026-12-28-v68 (公告說明:開啟排班頁/換月份自動載入,不再顯示空白;空白儲存先確認) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -6767,41 +6767,66 @@ const ANNOUNCE_TEMPLATE = `📢 急診班表使用說明
 ✨ 本月特別事項:
 (此處填本月公告,例:6/15-6/20 端午連假請預先告知調班)`;
 
-function loadAnnouncement() {
+// 公告說明輸入框:目前顯示的是哪個月的、使用者有沒有改到一半
+let _annShownMonth = null, _annDirty = false;
+function loadAnnouncement(force) {
   const m = state.month;
-  const stored = localStorage.getItem(`scheduleAnnouncement.${m}`);
   const ta = document.getElementById('announce-text');
-  if (ta && stored) { ta.value = stored; return; }
-  // ★ 這台沒有 → 去雲端撈回來(換電腦時不會是空白)
   if (!ta || !m) return;
+  if (!ta._annBound) { ta._annBound = true; ta.addEventListener('input', () => { _annDirty = true; }); }
+  // 換了月份 → 輸入框先換成那個月存在這台電腦的內容(沒有就先清空,不要留著上個月的字)
+  if (_annShownMonth !== m || force) {
+    _annShownMonth = m; _annDirty = false;
+    ta.value = localStorage.getItem(`scheduleAnnouncement.${m}`) || '';
+  } else if (!ta.value && !_annDirty) {
+    ta.value = localStorage.getItem(`scheduleAnnouncement.${m}`) || '';
+  }
+  // ★ 再跟雲端對一次:每次按「儲存」都會立刻寫雲端,所以雲端是準的。
+  //   這台是空的、或跟雲端不一樣(在別台電腦改過)→ 用雲端的。打字打到一半不會被蓋掉。
   (async () => {
     try {
       await ensureFirebase();
       const { ref, get } = window._fbHelpers;
       const mk = m.replace(/[.#$\[\]/]/g, '_');
-      const s = await get(ref(_firebaseDb, `schedules/${mk}/data/announcement`));
-      let txt = (s && s.exists()) ? (s.val() || '') : '';
+      const b = await get(ref(_firebaseDb, `schedules/${mk}/announcementBackup/text`));
+      let txt = (b && b.exists()) ? (b.val() || '') : '';
       if (!txt.trim()) {
-        const b = await get(ref(_firebaseDb, `schedules/${mk}/announcementBackup/text`));
-        txt = (b && b.exists()) ? (b.val() || '') : '';
+        const s = await get(ref(_firebaseDb, `schedules/${mk}/data/announcement`));
+        txt = (s && s.exists()) ? (s.val() || '') : '';
       }
-      {
-        if (txt && state.month === m && !ta.value) {
-          ta.value = txt;
-          try { localStorage.setItem(`scheduleAnnouncement.${m}`, txt); } catch (e) {}
-          console.log('[公告說明] 已從雲端取回', txt.length, '字');
-        }
+      if (txt && txt.trim() && state.month === m && !_annDirty && ta.value !== txt) {
+        ta.value = txt;
+        try { localStorage.setItem(`scheduleAnnouncement.${m}`, txt); } catch (e) {}
+        console.log('[公告說明] 已從雲端取回', txt.length, '字');
       }
     } catch (e) { console.warn('[公告說明] 雲端讀取失敗:', e); }
   })();
 }
+// ★ 以前只有「點開公告說明那一下」才會載入內容:重新開啟排班頁(區塊本來就是展開的)或換月份時,
+//   輸入框是空的或還留著上個月的字,看起來像不見了。現在開啟、登入、換月份都會自動載入。
+setInterval(() => {
+  try {
+    if (!state || !state.month) return;
+    if (typeof getAuthToken === 'function' && !getAuthToken()) return;
+    const ta = document.getElementById('announce-text');
+    if (!ta) return;
+    if (_annShownMonth !== state.month) { loadAnnouncement(); return; }
+    if (!ta.value && !_annDirty && document.activeElement !== ta && !window._annRetryAt) {
+      window._annRetryAt = Date.now();          // 空的 → 再向雲端問一次(只問一次,真的沒寫過就維持空白)
+      loadAnnouncement();
+    }
+  } catch (e) {}
+}, 2000);
 
 function saveAnnouncement() {
   const ta = document.getElementById('announce-text');
   if (!ta) return;
   const text = ta.value;
   const m = state.month;
+  // ★ 空白按儲存 = 把同仁看到的公告說明清掉,先確認(避免輸入框還沒載入就誤按)
+  if (!text.trim() && !confirm(`公告說明是空白的。\n\n按「確定」會把 ${m} 的公告說明清空,同仁就看不到了。\n要清空嗎?`)) { loadAnnouncement(true); return; }
   localStorage.setItem(`scheduleAnnouncement.${m}`, text);
+  _annShownMonth = m; _annDirty = false;
   // ★ 立刻寫雲端備份(清空 = 你明確要刪,備份一起清)
   (async () => {
     try {
