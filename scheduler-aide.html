@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- AIDE-VERSION: 2026-12-28-v22 (護理師/技助排班頁共用登入,切換不用再登入) -->
+<!-- AIDE-VERSION: 2026-12-28-v23 (不可上一天放一天:橘框標記、規則檢查列紅色、排班後提醒) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診技助事員排班工具 | ED Aide Scheduling</title>
@@ -655,6 +655,8 @@ td.shift-empty { background: #fff; color: #ccc; }
 /* 🔄 換過班的格子:框 + 右上角小三角(紫=換班申請、紅=leader 調班),不佔字 */
 td.cell-swap-req { box-shadow: inset 0 0 0 2px #7c3aed; position: relative; }
 td.cell-swap-leader { box-shadow: inset 0 0 0 2px #dc2626; position: relative; }
+/* 🚫 上一天放一天:橘色虛線框 + 右下角橘色角標 */
+td.cell-iso { outline: 2px dashed #ea580c; outline-offset: -3px; background-image: linear-gradient(to top left, #ea580c 0, #ea580c 7px, transparent 7px) !important; background-repeat: no-repeat; }
 td.cell-swap-req::before, td.cell-swap-leader::before {
   content: ''; position: absolute; top: 0; right: 0; width: 0; height: 0;
   border-style: solid; border-width: 0 9px 9px 0; pointer-events: none;
@@ -5956,6 +5958,13 @@ function renderTable() {
       if (noteText) cls += ' cell-with-note';
       const noteTitle = noteText ? `\n📌 ${noteText}` : '';
 
+      // 🚫 上一天放一天 → 橘色虛線框 + 右下角標
+      let isoTitle = '';
+      if (_isoApplies(p) && isIsolatedWorkDay(p, d)) {
+        cls += ' cell-iso';
+        isoTitle = '\n🚫 上一天放一天:這天前後都是休假';
+      }
+
       // 🔄 換過班的格子:換班申請 → 紫框「換」;leader 現場調班 → 紅框「調」
       const _sf = (state.scheduleFlags && state.scheduleFlags[p.id] && state.scheduleFlags[p.id][d]) || {};
       let swapBadge = '', swapTitle = '', swapAttr = '';
@@ -5973,7 +5982,7 @@ function renderTable() {
         const dispatchTitle = `${p.name} ${d}日 外派支援 ${p.dispatch || '(未填單位)'}`;
         html += `<td class="cell" data-pid="${p.id}" data-day="${d}" onclick="onCellClick(event)" oncontextmenu="onCellRightClick(event); return false;" style="background: #fee2e2; color: #b91c1c; font-weight: 600" title="${dispatchTitle}">外</td>`;
       } else {
-        html += `<td class="${cls}"${swapAttr} data-pid="${p.id}" data-day="${d}" onclick="onCellClick(event)" oncontextmenu="onCellRightClick(event); return false;" title="${p.name} ${d}日 ${shift}${titleSuffix}${markerSuffix}${deptSuffix}${halftimeSuffix}${noteTitle}${swapTitle}">${noteIndicator}${swapBadge}${display}${deptLabel}</td>`;
+        html += `<td class="${cls}"${swapAttr} data-pid="${p.id}" data-day="${d}" onclick="onCellClick(event)" oncontextmenu="onCellRightClick(event); return false;" title="${p.name} ${d}日 ${shift}${titleSuffix}${markerSuffix}${deptSuffix}${halftimeSuffix}${noteTitle}${swapTitle}${isoTitle}">${noteIndicator}${swapBadge}${display}${deptLabel}</td>`;
       }
     }
 
@@ -7379,6 +7388,7 @@ function setFairFilter(val) {
 
 function renderDemandSummary() {
   const D = state.rules.demand;
+  if (!$('demand-summary') || !D) return;   // 技助頁沒有這個區塊 → 不要讓整個重繪中斷
   $('demand-summary').innerHTML = `
     <div style="padding: 0.4rem; background: var(--line-soft); border-radius: 3px; margin-bottom: 0.3rem">
       <div style="font-size: 0.85rem; color: var(--ink-mute); margin-bottom: 2px">平日 (週二~六)</div>
@@ -7393,6 +7403,38 @@ function renderDemandSummary() {
       D ${D.monday.D} / E ${D.monday.E} / N ${D.monday.N}
     </div>
   `;
+}
+
+// ============================================================
+// 🚫 不可以「上一天放一天」(與護理師排班頁同一條規則):
+//   上班日前後兩天都沒上班就算;D D o D D 這種中間只休一天的不算。
+//   技術員/助理員人少,系統不自動改班(改了容易變成沒人上班),只標記 + 提醒,由排班者自己排。
+// ============================================================
+const _ISO_WORK = ['D', 'E', 'N', 'M', '12-20'];
+function isIsolatedWorkDay(p, d, days) {
+  const row = state.schedule[p.id] || {};
+  const v = row[d];
+  if (!(v === 'D' || v === 'E' || v === 'N' || v === '12-20')) return false;
+  days = days || getDaysInMonth(state.month);
+  if (d >= days) return false;                                  // 月底最後一天:看不到下個月,不判
+  const prevWork = d === 1 ? (Number(p.prevMonthConsec) > 0) : _ISO_WORK.includes(row[d - 1]);
+  if (prevWork) return false;
+  return !_ISO_WORK.includes(row[d + 1]);
+}
+function _isoApplies(p) { return !!(p && p.name && isCountingForCapacity(p) && p.level !== '工讀'); }
+// 排班後列出還有哪些「上一天放一天」(不改班)
+function tidyIsolatedWorkDays(label) {
+  const days = getDaysInMonth(state.month);
+  const left = [];
+  state.staff.filter(_isoApplies).forEach(p => { for (let d = 1; d < days; d++) if (isIsolatedWorkDay(p, d, days)) left.push({ name: p.name, day: d, shift: state.schedule[p.id][d] }); });
+  if (left.length) {
+    const mm = Number(state.month.slice(5));
+    const html = `🚫 <b>${escapeHTML(label || '排班')}後檢查「上一天放一天」</b><br>⚠ <b>${left.length} 格需要你調整</b>(班表上橘色虛線框):<br><span style="font-size:.82rem">`
+      + left.slice(0, 12).map(x => `${escapeHTML(x.name)} ${mm}/${x.day} ${x.shift}`).join('、')
+      + (left.length > 12 ? ` …等 ${left.length} 格(「規則檢查」有完整清單)` : '') + '</span>';
+    try { if (typeof _swapToast === 'function') _swapToast(html, null, 0); } catch (e) {}
+  }
+  return { extended: [], rested: [], left };
 }
 
 function checkViolations() {
@@ -7451,6 +7493,19 @@ function checkViolations() {
         title: `${p.name}: 連續上班 ${maxConsec} 天`,
         detail: '超過 6 天上限,建議插休',
       });
+    }
+  });
+
+  // ③-2 上一天放一天(前後兩天都沒上班)
+  state.staff.filter(_isoApplies).forEach(p => {
+    for (let d = 1; d < days; d++) {
+      if (isIsolatedWorkDay(p, d, days)) {
+        viols.push({
+          level: 'err',
+          title: `${p.name}: ${d}日孤立上班(${(state.schedule[p.id] || {})[d]})`,
+          detail: '上一天放一天:這天前後都是休假。請接成連續上班,或改成休假。',
+        });
+      }
     }
   });
 
@@ -12330,6 +12385,7 @@ function runShiftSwapFix() {
     }
   }
 
+  try { tidyIsolatedWorkDays('跳班補足'); } catch (e) { console.warn('[上一天放一天]', e); }
   renderTable();
 
   // Build comprehensive report
@@ -12642,6 +12698,7 @@ function doFairnessFix(target) {
     }
   });
 
+  try { tidyIsolatedWorkDays('休假補足'); } catch (e) { console.warn('[上一天放一天]', e); }
   renderTable();
   return report;
 }
@@ -15090,6 +15147,7 @@ function stage1FakeAlgorithm(clearMode) {
 }
 
 function finishAutoSchedule(result) {
+  try { tidyIsolatedWorkDays('自動排班'); } catch (e) { console.warn('[上一天放一天]', e); }
   $('auto-progress').style.display = 'none';
   $('auto-run-btn').disabled = false;
 
