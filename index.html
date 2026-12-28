@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v73 (步驟提示:已公告或休假天數已確定就不提醒休假補足;檢查步驟引導用 AI 調整→看能力配置→再公告) -->
+<!-- VERSION: 2026-12-28-v74 (規則檢查精簡:連上6天才提醒、假日只看整月無週六/週日休、大夜後接班與連假次數不再提醒) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -10084,25 +10084,17 @@ function checkViolations() {
           viols.push({ level: 'warn', title: `${p.name}: ${d-1}日行政後${d}日接大夜`, detail: '行政班後直接接大夜,建議插休' });
         }
 
-        // N → 非休假 警告(N 之後建議休息)
-        if (R.warnNafter && prev === 'N' && shift && !['OFF','off','o','O','V'].includes(shift)) {
-          viols.push({ level: 'warn', title: `${p.name}: ${d-1}日大夜後${d}日直接接 ${shift} 班`, detail: '建議大夜後安排休息日緩衝' });
-        }
+        // (2026-12-28 護理長決定)大夜後接班不再提醒:N 連上是正常排法,休假後本來就可以接任何班
       }
     }
 
-    // Consecutive work days
-    if (maxConsec > R.maxConsec) {
+    // Consecutive work days — (2026-12-28 護理長決定)連續 6 天以上才提醒;超過上限才算違規
+    if (maxConsec >= 6 || maxConsec > R.maxConsec) {
+      const over = maxConsec > R.maxConsec;
       viols.push({
-        level: 'err',
-        title: `${p.name}: 連續上班 ${maxConsec} 天`,
-        detail: `超過 ${R.maxConsec} 天上限`,
-      });
-    } else if (maxConsec >= R.warnConsec) {
-      viols.push({
-        level: 'warn',
-        title: `${p.name}: 連上 ${maxConsec} 天`,
-        detail: `已達警告線(${R.warnConsec} 天)`,
+        level: over ? 'err' : 'warn',
+        title: over ? `${p.name}: 連續上班 ${maxConsec} 天` : `${p.name}: 連上 ${maxConsec} 天`,
+        detail: over ? `超過 ${R.maxConsec} 天上限` : '連續上班已達 6 天',
       });
     }
 
@@ -10115,24 +10107,8 @@ function checkViolations() {
       });
     }
 
-    // Weekend check — only if the person has any working shift
     const hasAnyShift = Object.values(s).some(v => v === 'D' || v === 'E' || v === 'N' || v === 'M');
-    if (hasAnyShift) {
-      if (W.minSat > 0 && satCount < W.minSat) {
-        viols.push({
-          level: 'warn',
-          title: `${p.name}: 週六班 ${satCount} 次`,
-          detail: `少於最低 ${W.minSat} 次`,
-        });
-      }
-      if (W.minSun > 0 && sunCount < W.minSun) {
-        viols.push({
-          level: 'warn',
-          title: `${p.name}: 週日班 ${sunCount} 次`,
-          detail: `少於最低 ${W.minSun} 次`,
-        });
-      }
-    }
+    // (2026-12-28 護理長決定)假日只檢查「整月沒有週六休/週日休」;週六日上班次數、連假次數不再提醒
 
     // NEW: Weekend rest check (each person should have ≥1 Sat OFF and ≥1 Sun OFF)
     if (hasAnyShift) {
@@ -10160,30 +10136,6 @@ function checkViolations() {
       }
     }
 
-    // NEW: Consecutive rest day count (連假 = ≥2 days off in a row)
-    if (hasAnyShift) {
-      let consecRest = 0, longRestSpans = 0;
-      for (let d = 1; d <= days; d++) {
-        const v = s[d];
-        const isOffShift = v === 'OFF' || v === 'off' || v === 'o' || v === 'O' || v === 'V';
-        if (isOffShift) {
-          consecRest++;
-        } else {
-          if (consecRest >= 2) longRestSpans++;
-          consecRest = 0;
-        }
-      }
-      if (consecRest >= 2) longRestSpans++;  // close trailing span
-
-      const minLongRest = state.rules.weekend.minConsecRest !== undefined ? state.rules.weekend.minConsecRest : 2;
-      if (longRestSpans < minLongRest) {
-        viols.push({
-          level: 'warn',
-          title: `${p.name}: 連假 ${longRestSpans} 次`,
-          detail: `建議至少 ${minLongRest} 次連假(2 天以上連續休假)`,
-        });
-      }
-    }
   });
 
   // === 能力集合檢查:某人被排到 preferredShift 與 canSwapTo 都沒勾的班 ===
