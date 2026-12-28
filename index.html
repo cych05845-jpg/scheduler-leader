@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v68 (公告說明:開啟排班頁/換月份自動載入,不再顯示空白;空白儲存先確認) -->
+<!-- VERSION: 2026-12-28-v69 (能力配置:只能上治療區+留觀區的上限預設改為每班 8 人) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -9451,7 +9451,7 @@ const CAPMIX_DEFAULT = {
   D: { lead: 1, tri: 3, cpr: 5, P: 6 },
   E: { lead: 1, tri: 3, cpr: 5, P: 6 },
   N: { lead: 1, tri: 3, cpr: 4, P: 5 },
-  basicMax: 6,    // 同一班只能上治療區+留觀區的人,最多幾位(7 位以上就提醒)
+  basicMax: 8,    // 同一班只能上治療區+留觀區的人,最多幾位(9 位以上就提醒)
 };
 function getCapCheck() {
   const saved = (state.rules && state.rules.capCheck) || {};
