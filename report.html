@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<!-- REPORT-VERSION: 2026-12-29-v1 (請假、遲到統計報表;排班者登入後才看得到) -->
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>急診排班報表</title>
+<style>
+  :root{ --bg:#f4f6f8; --card:#fff; --ink:#1f2933; --mute:#64748b; --line:#e2e8f0; --accent:#0f766e; --accent-soft:#e6f4f1; --warn:#96600f; --warn-soft:#fdf0d9; }
+  *{ box-sizing:border-box }
+  body{ margin:0; background:var(--bg); color:var(--ink); font-family:"Noto Sans TC","PingFang TC","Microsoft JhengHei",system-ui,sans-serif; font-size:15px; line-height:1.6 }
+  header{ background:var(--accent); color:#fff; padding:14px 20px; display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+  header h1{ margin:0; font-size:1.15rem; font-weight:700; flex:1; min-width:200px }
+  header a{ color:#fff; font-size:0.88rem; opacity:0.9 }
+  main{ max-width:1100px; margin:0 auto; padding:16px }
+  .card{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:14px }
+  .controls{ display:flex; gap:14px; flex-wrap:wrap; align-items:flex-end }
+  .controls label{ display:block; font-size:0.78rem; color:var(--mute); margin-bottom:3px }
+  select, button{ font-family:inherit; font-size:0.92rem }
+  select{ padding:7px 9px; border:1px solid #cbd5e1; border-radius:7px; background:#fff }
+  .seg{ display:inline-flex; border:1px solid #cbd5e1; border-radius:8px; overflow:hidden }
+  .seg button{ border:0; background:#fff; padding:7px 14px; cursor:pointer; color:var(--mute) }
+  .seg button.on{ background:var(--accent); color:#fff; font-weight:700 }
+  .btn{ padding:7px 14px; border-radius:7px; border:1px solid var(--accent); background:#fff; color:var(--accent); cursor:pointer; font-weight:600 }
+  .btn.solid{ background:var(--accent); color:#fff }
+  .tabs{ display:flex; gap:6px; margin-bottom:-1px }
+  .tabs button{ border:1px solid var(--line); border-bottom:0; background:#eef2f6; padding:9px 18px; border-radius:9px 9px 0 0; cursor:pointer; color:var(--mute); font-weight:600 }
+  .tabs button.on{ background:#fff; color:var(--accent) }
+  .panel{ border-radius:0 10px 10px 10px }
+  .sum{ display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px }
+  .sum div{ background:var(--accent-soft); border-radius:8px; padding:8px 14px; min-width:110px }
+  .sum b{ display:block; font-size:1.3rem; line-height:1.2; font-variant-numeric:tabular-nums }
+  .sum span{ font-size:0.78rem; color:var(--mute) }
+  .scroll{ overflow-x:auto }
+  table{ border-collapse:collapse; width:100%; font-size:0.9rem }
+  th, td{ border-bottom:1px solid var(--line); padding:7px 10px; text-align:center; white-space:nowrap; font-variant-numeric:tabular-nums }
+  th{ background:#f8fafc; color:var(--mute); font-weight:600; position:sticky; top:0; cursor:pointer; user-select:none }
+  th:first-child, td:first-child{ text-align:left; position:sticky; left:0; background:#fff; font-weight:600 }
+  th:first-child{ background:#f8fafc }
+  tbody tr{ cursor:pointer }
+  tbody tr:hover td{ background:#f1f8f6 }
+  td.z{ color:#cbd5e1 }
+  td.tot{ font-weight:700 }
+  tr.detail td{ text-align:left; background:#fbfcfd; white-space:normal; cursor:default; font-weight:400; color:#334155; font-size:0.86rem; padding:8px 14px }
+  .chip{ display:inline-block; margin:2px 6px 2px 0; padding:1px 8px; border-radius:10px; background:var(--accent-soft) }
+  .chip.late{ background:var(--warn-soft); color:var(--warn) }
+  .mute{ color:var(--mute); font-size:0.84rem }
+  .gate{ max-width:460px; margin:60px auto; text-align:center }
+  @media print{ header a, .controls, .tabs, .noprint{ display:none !important } body{ background:#fff } .card{ border:0; padding:0 } th{ position:static } }
+</style>
+</head>
+<body>
+<header>
+  <h1>📊 急診排班報表</h1>
+  <a href="index.html">← 回排班頁</a>
+</header>
+<main>
+  <div id="gate" class="card gate" style="display:none">
+    <div style="font-size:2rem">🔒</div>
+    <p><strong>這一頁只有排班者看得到。</strong></p>
+    <p class="mute">請先到排班頁登入,再從排班頁上方的「📊 報表」進來。</p>
+    <p><a class="btn solid" href="index.html" style="text-decoration:none; display:inline-block">前往排班頁登入</a></p>
+  </div>
+
+  <div id="app" style="display:none">
+    <div class="card controls noprint">
+      <div><label>班表</label>
+        <div class="seg" id="seg-sys"><button data-v="nurse" class="on">護理師</button><button data-v="aide">技術員/助理員</button></div></div>
+      <div><label>年度</label><select id="sel-year"></select></div>
+      <div><label>從</label><select id="sel-from"></select></div>
+      <div><label>到</label><select id="sel-to"></select></div>
+      <div><label>&nbsp;</label><label style="font-size:0.9rem; color:var(--ink)"><input type="checkbox" id="chk-only" checked> 只列有記錄的人</label></div>
+      <div style="margin-left:auto; display:flex; gap:8px">
+        <button class="btn" id="btn-csv">⬇ 匯出 Excel(CSV)</button>
+        <button class="btn" onclick="window.print()">🖨 列印</button>
+      </div>
+    </div>
+
+    <div class="tabs noprint">
+      <button data-t="leave" class="on">請假</button>
+      <button data-t="late">遲到</button>
+    </div>
+    <div class="card panel">
+      <div id="status" class="mute">載入中…</div>
+      <div id="out"></div>
+    </div>
+    <div class="mute noprint" style="padding:0 4px">
+      資料來源:已存到雲端的班表。特休=班表上的 V;其他假別=當班 Leader 在「臨時調班」頁劃的假;遲到=Leader 在「臨時調班」頁記的遲到。點任一列可以看日期明細。
+    </div>
+  </div>
+</main>
+
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.13.2/firebase-app.js';
+import { getDatabase, ref, get } from 'https://www.gstatic.com/firebasejs/10.13.2/firebase-database.js';
+
+// ---- 只有排班者(排班頁已登入)才看得到 ----
+function schedulerSession() {
+  for (const k of ['leaderSession', 'aideLeaderSession']) {
+    try {
+      const s = JSON.parse(localStorage.getItem(k) || 'null');
+      if (s && s.token && s.expiresAt && new Date(s.expiresAt) > new Date()) return s;
+    } catch (e) {}
+  }
+  return null;
+}
+const SESSION = schedulerSession();
+if (!SESSION) {
+  document.getElementById('gate').style.display = 'block';
+} else {
+  document.getElementById('app').style.display = 'block';
+  start();
+}
+
+function start() {
+  const app = initializeApp({
+    apiKey: "AIzaSyDiR4V_KZTBaLIuPLZOben9r4HFprGTW1k",
+    authDomain: "cych-ed-scheduling.firebaseapp.com",
+    databaseURL: "https://cych-ed-scheduling-default-rtdb.asia-southeast1.firebasedatabase.app",
+    projectId: "cych-ed-scheduling",
+  });
+  const db = getDatabase(app);
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  const now = new Date();
+  const S = { sys: 'nurse', year: now.getFullYear(), from: 1, to: 12, tab: 'leave', only: true, sort: null, open: null, cache: {}, rows: null };
+  const KNOWN = ['病假', '事假', '公假', '喪假', '生理假'];
+
+  // ---- 控制項 ----
+  for (let y = now.getFullYear() + 1; y >= 2026; y--) $('sel-year').add(new Option(y + ' 年', y));
+  $('sel-year').value = S.year;
+  for (let m = 1; m <= 12; m++) { $('sel-from').add(new Option(m + ' 月', m)); $('sel-to').add(new Option(m + ' 月', m)); }
+  $('sel-from').value = 1; $('sel-to').value = 12;
+  $('seg-sys').addEventListener('click', e => { const v = e.target.dataset.v; if (!v) return; S.sys = v; [...$('seg-sys').children].forEach(b => b.classList.toggle('on', b.dataset.v === v)); S.open = null; load(); });
+  $('sel-year').onchange = () => { S.year = +$('sel-year').value; S.open = null; load(); };
+  $('sel-from').onchange = () => { S.from = +$('sel-from').value; if (S.to < S.from) { S.to = S.from; $('sel-to').value = S.to; } S.open = null; load(); };
+  $('sel-to').onchange = () => { S.to = +$('sel-to').value; if (S.to < S.from) { S.from = S.to; $('sel-from').value = S.from; } S.open = null; load(); };
+  $('chk-only').onchange = () => { S.only = $('chk-only').checked; render(); };
+  document.querySelector('.tabs').addEventListener('click', e => { const t = e.target.dataset.t; if (!t) return; S.tab = t; S.sort = null; S.open = null; [...document.querySelectorAll('.tabs button')].forEach(b => b.classList.toggle('on', b.dataset.t === t)); render(); });
+  $('btn-csv').onclick = exportCsv;
+
+  // ---- 讀資料 ----
+  const toList = v => Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
+  const eachDay = (row, fn) => { if (!row) return; if (Array.isArray(row)) row.forEach((v, i) => { if (v != null) fn(i, v); }); else Object.keys(row).forEach(k => fn(+k, row[k])); };
+
+  async function fetchMonth(sys, mk) {
+    const key = sys + '|' + mk;
+    if (S.cache[key] !== undefined) return S.cache[key];
+    const base = sys === 'aide' ? 'aide-schedules' : 'schedules';
+    let out = null;
+    try {
+      const [sd, sa] = await Promise.all([get(ref(db, `${base}/${mk}/data`)), get(ref(db, `${base}/${mk}/attendance`))]);
+      if (sd.exists()) out = { data: sd.val() || {}, attendance: sa.exists() ? (sa.val() || {}) : {} };
+    } catch (e) { console.warn('[報表] 讀取失敗', mk, e); out = { error: e.message || String(e) }; }
+    S.cache[key] = out;
+    return out;
+  }
+
+  async function load() {
+    $('status').textContent = '載入中…'; $('out').innerHTML = '';
+    const sys = S.sys, year = S.year, from = S.from, to = S.to;
+    const months = [];
+    for (let m = from; m <= to; m++) months.push(`${year}-${String(m).padStart(2, '0')}`);
+    const got = await Promise.all(months.map(mk => fetchMonth(sys, mk)));
+    if (sys !== S.sys || year !== S.year || from !== S.from || to !== S.to) return;   // 等的時候條件又變了
+
+    const people = new Map();      // 姓名 → { name, level, order, leave:{假別:[{m,d}]}, late:[{m,d,minutes,shift,note}] }
+    const P = (name, level, order) => { if (!people.has(name)) people.set(name, { name, level: level || '', order, leave: {}, late: [] }); const p = people.get(name); if (level) p.level = level; p.order = order; return p; };
+    const have = [], missing = [], failed = [];
+    months.forEach((mk, i) => {
+      const node = got[i], m = +mk.slice(5);
+      if (!node) { missing.push(m); return; }
+      if (node.error) { failed.push(m); return; }
+      have.push(m);
+      const d = node.data, staff = toList(d.staff), byId = {};
+      staff.forEach((p, idx) => { if (p && p.name) { byId[p.id] = p; P(p.name, p.level, (have.length * 1000) + idx); } });
+      const add = (pid, type, day) => { const sp = byId[pid]; if (!sp) return; const p = people.get(sp.name); (p.leave[type] = p.leave[type] || []).push({ m, d: day }); };
+      // 特休:班表上的 V
+      Object.keys(d.schedule || {}).forEach(pid => eachDay(d.schedule[pid], (day, v) => { if (v === 'V' && day >= 1) add(pid, '特休', day); }));
+      // 其他假別:Leader 劃的假
+      Object.keys(d.flags || {}).forEach(pid => eachDay(d.flags[pid], (day, f) => { if (f && f.leaveMarked === true) add(pid, String(f.leaveReason || '請假').trim() || '請假', day); }));
+      // 遲到
+      Object.values(node.attendance || {}).forEach(r => {
+        if (!r || r.type !== 'late') return;
+        const name = (byId[r.pid] && byId[r.pid].name) || r.name; if (!name) return;
+        P(name, (byId[r.pid] || {}).level, people.has(name) ? people.get(name).order : 99999).late.push({ m, d: +r.day, minutes: +r.minutes || 0, shift: r.shift || '', note: r.note || '' });
+      });
+    });
+    S.rows = { people: [...people.values()].sort((a, b) => a.order - b.order), have, missing, failed, year };
+    render();
+  }
+
+  // ---- 畫面 ----
+  const dayText = arr => arr.slice().sort((a, b) => a.m - b.m || a.d - b.d).map(x => `${x.m}/${x.d}`).join('、');
+  function leaveTypes(people) {
+    const seen = new Set(); people.forEach(p => Object.keys(p.leave).forEach(t => seen.add(t)));
+    const rest = [...seen].filter(t => t !== '特休' && !KNOWN.includes(t)).sort();
+    return ['特休', ...KNOWN.filter(t => seen.has(t)), ...rest];
+  }
+
+  function buildTable() {
+    const R = S.rows;
+    if (S.tab === 'leave') {
+      const types = leaveTypes(R.people);
+      const head = ['姓名', '職級', ...types, '請假合計(不含特休)'];
+      const rows = R.people.map(p => {
+        const n = types.map(t => (p.leave[t] || []).length);
+        const other = n.reduce((a, b, i) => a + (types[i] === '特休' ? 0 : b), 0);
+        const detail = types.filter(t => p.leave[t]).map(t => `<span class="chip">${esc(t)} ${p.leave[t].length} 天</span>${esc(dayText(p.leave[t]))}`).join('<br>');
+        return { key: p.name, cells: [p.name, p.level, ...n, other], any: n.some(x => x > 0), detail, plain: types.filter(t => p.leave[t]).map(t => `${t}:${dayText(p.leave[t])}`).join(';') };
+      });
+      const tot = types.map((t, i) => rows.reduce((a, r) => a + r.cells[2 + i], 0));
+      const sum = types.map((t, i) => [t, tot[i] + ' 天']);
+      return { head, rows, sum, numFrom: 2, empty: '這段期間沒有請假記錄。' };
+    }
+    const head = ['姓名', '職級', '遲到次數', '合計(分)', '最長一次(分)'];
+    const rows = R.people.map(p => {
+      const L = p.late.slice().sort((a, b) => a.m - b.m || a.d - b.d);
+      const mins = L.reduce((a, x) => a + x.minutes, 0);
+      const detail = L.map(x => `<span class="chip late">${x.m}/${x.d}${x.shift ? ' ' + esc(x.shift) + ' 班' : ''}</span>${x.minutes} 分${x.note ? '・' + esc(x.note) : ''}`).join('<br>');
+      return { key: p.name, cells: [p.name, p.level, L.length, mins, L.reduce((a, x) => Math.max(a, x.minutes), 0)], any: L.length > 0, detail, plain: L.map(x => `${x.m}/${x.d} ${x.minutes}分${x.note ? '(' + x.note + ')' : ''}`).join(';') };
+    });
+    const cnt = rows.reduce((a, r) => a + r.cells[2], 0), mins = rows.reduce((a, r) => a + r.cells[3], 0);
+    return { head, rows, sum: [['遲到人數', rows.filter(r => r.any).length + ' 人'], ['遲到次數', cnt + ' 次'], ['合計', mins + ' 分']], numFrom: 2,
+             empty: '這段期間沒有遲到記錄。遲到要由當班 Leader 在「臨時調班」頁,點人員卡上的「遲到」來記。' };
+  }
+
+  function visibleRows(T) {
+    let rows = S.only ? T.rows.filter(r => r.any) : T.rows.slice();
+    if (S.sort) { const { col, dir } = S.sort; rows.sort((a, b) => { const x = a.cells[col], y = b.cells[col]; return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y), 'zh-Hant')) * dir; }); }
+    return rows;
+  }
+
+  function render() {
+    const R = S.rows; if (!R) return;
+    const T = buildTable(), rows = visibleRows(T);
+    const range = !R.have.length ? `${R.year} 年` : (R.have.length === 1 ? `${R.year} 年 ${R.have[0]} 月` : `${R.year} 年 ${R.have[0]}–${R.have[R.have.length - 1]} 月`);
+    let st = `<strong>${esc(range)}</strong>・${S.sys === 'aide' ? '技術員/助理員' : '護理師'}・有資料的月份:${R.have.length ? R.have.join('、') + ' 月' : '無'}`;
+    if (R.missing.length) st += `<br>沒有班表的月份(未列入):${R.missing.join('、')} 月`;
+    if (R.failed.length) st += `<br><span style="color:#b91c1c">讀取失敗的月份:${R.failed.join('、')} 月,請重新整理再試</span>`;
+    $('status').innerHTML = st;
+    if (!R.have.length) { $('out').innerHTML = ''; return; }
+    let h = `<div class="sum">${T.sum.map(([k, v]) => `<div><b>${esc(v)}</b><span>${esc(k)}</span></div>`).join('')}</div>`;
+    if (!rows.length) { h += `<p class="mute">${esc(T.empty)}</p>`; $('out').innerHTML = h; return; }
+    h += `<div class="scroll"><table><thead><tr>${T.head.map((t, i) => `<th data-c="${i}">${esc(t)}${S.sort && S.sort.col === i ? (S.sort.dir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('')}</tr></thead><tbody>`;
+    rows.forEach(r => {
+      h += `<tr data-k="${esc(r.key)}">${r.cells.map((c, i) => `<td class="${i >= T.numFrom && c === 0 ? 'z' : ''}${i === r.cells.length - 1 && S.tab === 'leave' ? ' tot' : ''}">${esc(c)}</td>`).join('')}</tr>`;
+      if (S.open === r.key && r.detail) h += `<tr class="detail"><td colspan="${T.head.length}">${r.detail}</td></tr>`;
+    });
+    h += `</tbody></table></div>`;
+    $('out').innerHTML = h;
+  }
+  $('out').addEventListener('click', e => {
+    const th = e.target.closest('th');
+    if (th) { const c = +th.dataset.c; S.sort = (S.sort && S.sort.col === c) ? (S.sort.dir < 0 ? { col: c, dir: 1 } : null) : { col: c, dir: c >= 2 ? -1 : 1 }; render(); return; }
+    const tr = e.target.closest('tbody tr'); if (!tr || tr.classList.contains('detail')) return;
+    S.open = S.open === tr.dataset.k ? null : tr.dataset.k; render();
+  });
+
+  function exportCsv() {
+    const R = S.rows; if (!R || !R.have.length) { alert('目前沒有資料可以匯出'); return; }
+    const T = buildTable(), rows = visibleRows(T);
+    const q = v => { let s = String(v == null ? '' : v); if (/^[=+\-@]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+    const lines = [[...T.head, '日期明細'].map(q).join(',')];
+    rows.forEach(r => lines.push([...r.cells, r.plain].map(q).join(',')));
+    const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${S.tab === 'leave' ? '請假' : '遲到'}統計_${S.sys === 'aide' ? '技助' : '護理師'}_${R.year}年${R.have[0]}-${R.have[R.have.length - 1]}月.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
+  window.__report = { S, load };
+  load();
+}
+</script>
+</body>
+</html>

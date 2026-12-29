@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- LEADER-VERSION: 2026-07-18-v13 (換班加off+醒目標示+OFF區可取消換班) -->
+<!-- LEADER-VERSION: 2026-12-29-v14 (人員卡新增「遲到」:記分鐘數與備註,直接存雲端供報表統計) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>現場排科調整 — Leader</title>
@@ -95,6 +95,9 @@
   .pcard-btn.leave { background: #eef2f7; color: #7b8794; }
   .pcard-btn.leave:hover { background: #e2e8f0; }
   .pcard-btn.restore { background: #e3ebe3; color: #4a7a5a; }
+  .pcard-btn.late { background: #fdf0d9; color: #96600f; }
+  .pcard-btn.late:hover { background: #f9e3ba; }
+  .pcard-late { display: inline-block; padding: 3px 10px; border-radius: 8px; font-weight: 700; font-size: 0.8rem; background: #fdf0d9; color: #96600f; margin-bottom: 6px; cursor: pointer; }
   /* 工時標記(藍綠,跟科別區分) */
   .pcard-hours {
     display: inline-block; padding: 3px 10px; border-radius: 8px; font-weight: 700;
@@ -288,6 +291,33 @@
         <input id="leave-other" type="text" placeholder="其他原因..." style="flex:1; padding:9px; border:1px solid #d1d5db; border-radius:7px">
         <button onclick="applyLeaveOther()" style="padding:9px 14px; background:#dc2626; color:white; border:none; border-radius:7px; font-weight:700; cursor:pointer">確定</button>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- 遲到彈窗(記錄直接存雲端,給護理長報表用;不影響班表) -->
+<div class="modal" id="late-modal">
+  <div class="modal-card">
+    <div class="modal-head" style="background:#b7791f">
+      <span id="late-modal-title">記錄遲到</span>
+      <span onclick="closeModal('late-modal')" style="cursor:pointer">✕</span>
+    </div>
+    <div class="modal-body">
+      <div style="font-size:0.85rem; color:#64748b; margin-bottom:8px">遲到幾分鐘?點選或自己輸入。按下就直接存檔。</div>
+      <div class="reason-grid">
+        <div class="reason-opt" onclick="applyLate(5)">5 分</div>
+        <div class="reason-opt" onclick="applyLate(10)">10 分</div>
+        <div class="reason-opt" onclick="applyLate(15)">15 分</div>
+        <div class="reason-opt" onclick="applyLate(30)">30 分</div>
+        <div class="reason-opt" onclick="applyLate(60)">60 分</div>
+        <div class="reason-opt" onclick="applyLate(120)">120 分</div>
+      </div>
+      <input id="late-note" type="text" placeholder="備註(可不填,例如:塞車、已電話告知)" style="width:100%; box-sizing:border-box; padding:9px; border:1px solid #d1d5db; border-radius:7px; margin-bottom:8px">
+      <div style="display:flex; gap:6px">
+        <input id="late-min" type="number" min="1" max="600" inputmode="numeric" placeholder="其他分鐘數" style="flex:1; padding:9px; border:1px solid #d1d5db; border-radius:7px">
+        <button onclick="applyLateOther()" style="padding:9px 14px; background:#b7791f; color:white; border:none; border-radius:7px; font-weight:700; cursor:pointer">確定</button>
+      </div>
+      <button id="late-remove" onclick="removeLate()" style="display:none; width:100%; margin-top:10px; padding:9px; background:white; color:#b91c1c; border:1px solid #fca5a5; border-radius:7px; font-weight:700; cursor:pointer">取消這筆遲到記錄</button>
     </div>
   </div>
 </div>
@@ -664,6 +694,10 @@ function renderPeople() {
         if (f.hoursNote) {
           html += `<div class="pcard-hours" onclick="openHoursPicker('${p.id}')">⏱ ${esc(f.hoursNote)}</div>`;
         }
+        const lateRec = lateOf(p.id, S.day);
+        if (lateRec) {
+          html += `<div class="pcard-late" onclick="openLatePicker('${p.id}')">⏰ 遲到 ${esc(String(lateRec.minutes || 0))} 分${lateRec.note ? '・' + esc(lateRec.note) : ''}</div>`;
+        }
         if (f.shiftChanged) {
           const orig = f.origShift || '';
           const origIsOff = ['o','off','OFF','O','V',''].includes(orig);
@@ -674,6 +708,7 @@ function renderPeople() {
         html += `<button class="pcard-btn shift" onclick="openShiftPicker('${p.id}')">換班</button>`;
         html += `<button class="pcard-btn hours" onclick="openHoursPicker('${p.id}')">工時</button>`;
         html += `<button class="pcard-btn leave" onclick="openLeavePicker('${p.id}')">劃假</button>`;
+        html += `<button class="pcard-btn late" onclick="openLatePicker('${p.id}')">遲到</button>`;
         html += `</div>`;
       }
       html += `</div>`;
@@ -1063,6 +1098,57 @@ window.restorePerson = function(pid) {
   logAdjust(pid, { action:'restore', who: personName(pid) });
   S.dirty = true;
   renderPeople();
+};
+
+// ===== 遲到 =====
+// 存在 {schedules|aide-schedules}/{月}/attendance/{日}_{人員id},跟班表資料分開:
+// 不會被排班頁存檔/公告蓋掉,也不用按「儲存並更新雲端」,記了就存。
+function lateOf(pid, day) {
+  const a = (S.cloudNode && S.cloudNode.attendance) || {};
+  const r = a[`${day}_${pid}`];
+  return r && r.type === 'late' ? r : null;
+}
+function lateRef(pid, day) {
+  const path = S.system === 'aide' ? 'aide-schedules' : 'schedules';
+  const monthKey = S.month.replace(/[.#$\[\]/]/g, '_');
+  return ref(db, `${path}/${monthKey}/attendance/${day}_${pid}`);
+}
+window.openLatePicker = function(pid) {
+  S.editingPid = pid;
+  const cur = lateOf(pid, S.day);
+  document.getElementById('late-modal-title').textContent = `${personName(pid)} 遲到(${S.month.split('-')[1]}/${S.day})`;
+  document.getElementById('late-min').value = cur ? cur.minutes : '';
+  document.getElementById('late-note').value = cur ? (cur.note || '') : '';
+  document.getElementById('late-remove').style.display = cur ? 'block' : 'none';
+  openModal('late-modal');
+};
+window.applyLateOther = function() {
+  const v = parseInt(document.getElementById('late-min').value, 10);
+  if (!(v > 0)) { alert('請輸入遲到幾分鐘'); return; }
+  applyLate(v);
+};
+window.applyLate = async function(minutes) {
+  const pid = S.editingPid, day = S.day;
+  const sh = ((S.cloudNode.data.schedule || {})[pid] || {})[day] || '';
+  const rec = { type: 'late', pid, name: personName(pid), day, shift: sh, minutes: Math.min(600, Math.max(1, Math.round(minutes))),
+                note: document.getElementById('late-note').value.trim().slice(0, 60), by: S.role || 'leader', at: new Date().toISOString() };
+  try {
+    await set(lateRef(pid, day), rec);
+    if (!S.cloudNode.attendance) S.cloudNode.attendance = {};
+    S.cloudNode.attendance[`${day}_${pid}`] = rec;
+    closeModal('late-modal');
+    renderPeople();
+  } catch (e) { alert('遲到記錄存檔失敗:' + (e.message || e) + '\n\n請再試一次,或告知護理長。'); }
+};
+window.removeLate = async function() {
+  const pid = S.editingPid, day = S.day;
+  if (!confirm(`取消「${personName(pid)}」${S.month.split('-')[1]}/${day} 的遲到記錄?`)) return;
+  try {
+    await set(lateRef(pid, day), null);
+    if (S.cloudNode.attendance) delete S.cloudNode.attendance[`${day}_${pid}`];
+    closeModal('late-modal');
+    renderPeople();
+  } catch (e) { alert('取消失敗:' + (e.message || e)); }
 };
 
 // ===== 記錄 =====

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- VERSION: 2026-12-28-v77 (留停人員不再消失:建立新月份/存主檔/雲端載入都保留留停的人,可復職回原位;可從之前月份找回) -->
+<!-- VERSION: 2026-12-29-v78 (上方新增「📊 報表」入口:請假、遲到統計) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>急診排班輔助工具 | ED Scheduling Assistant</title>
@@ -1727,6 +1727,7 @@ td.cell.viol-consec { outline: 2px dashed var(--err); outline-offset: -2px; }
         <button onclick="document.getElementById('vacation-quick-import').click()" title="排班中途匯入預假摘要表(只填 OFF/off,不影響其他)" style="background: #b91c1c; color: white; border-color: #b91c1c">⬆ 匯入預假</button>
         <input type="file" id="vacation-quick-import" accept=".xlsx,.xls" style="display: none" onchange="importVacationSummary(event)">
         <button onclick="openBookingModal()" title="預約假期:看同仁預約、抽籤、帶入班表" style="background: #0d9488; color: white; border-color: #0d9488">🌴 預約假期</button>
+        <button onclick="window.open('report.html', '_blank')" title="報表:請假、遲到統計(可選月份、匯出 Excel)" style="background: #0f766e; color: white; border-color: #0f766e">📊 報表</button>
         <button onclick="openSwapModal()" title="換班申請:核准同仁換班、帶入班表" style="background: #7c3aed; color: white; border-color: #7c3aed">🔄 換班申請<span id="swap-pending-dot" style="display:none; background:#fff; color:#7c3aed; border-radius:10px; padding:0 6px; font-size:0.75rem; margin-left:4px; font-weight:800"></span></button>
         <button class="install-app-btn" onclick="installApp()" style="display:none; background:#ecfdf5; color:#047857; border-color:#6ee7b7" title="安裝成桌面程式,之後從桌面圖示開啟">💻 安裝成程式</button>
         <button id="kbd-mode-btn" onclick="toggleKeyboardMode()" title="Excel 式操作:方向鍵移動、直接打字填班、Enter 往下跳">⌨ 鍵盤模式</button>
