@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
-<!-- REPORT-VERSION: 2026-12-29-v1 (請假、遲到統計報表;排班者登入後才看得到) -->
+<!-- REPORT-VERSION: 2026-12-29-v2 (請假、工時加減、遲到統計;排班者登入後才看得到) -->
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
@@ -79,6 +79,7 @@
 
     <div class="tabs noprint">
       <button data-t="leave" class="on">請假</button>
+      <button data-t="hours">工時加減</button>
       <button data-t="late">遲到</button>
     </div>
     <div class="card panel">
@@ -86,7 +87,7 @@
       <div id="out"></div>
     </div>
     <div class="mute noprint" style="padding:0 4px">
-      資料來源:已存到雲端的班表。特休=班表上的 V;其他假別=當班 Leader 在「臨時調班」頁劃的假;遲到=Leader 在「臨時調班」頁記的遲到。點任一列可以看日期明細。
+      資料來源:已存到雲端的班表。特休=班表上的 V;其他假別=當班 Leader 在「臨時調班」頁劃的假;工時加減=Leader 按「工時」記的加時/減時;遲到=Leader 按「遲到」記的,或工時備註裡寫了「遲到」的。點任一列可以看日期明細。
     </div>
   </div>
 </main>
@@ -167,7 +168,7 @@ function start() {
     if (sys !== S.sys || year !== S.year || from !== S.from || to !== S.to) return;   // 等的時候條件又變了
 
     const people = new Map();      // 姓名 → { name, level, order, leave:{假別:[{m,d}]}, late:[{m,d,minutes,shift,note}] }
-    const P = (name, level, order) => { if (!people.has(name)) people.set(name, { name, level: level || '', order, leave: {}, late: [] }); const p = people.get(name); if (level) p.level = level; p.order = order; return p; };
+    const P = (name, level, order) => { if (!people.has(name)) people.set(name, { name, level: level || '', order, leave: {}, late: [], hours: [] }); const p = people.get(name); if (level) p.level = level; p.order = order; return p; };
     const have = [], missing = [], failed = [];
     months.forEach((mk, i) => {
       const node = got[i], m = +mk.slice(5);
@@ -180,7 +181,17 @@ function start() {
       // 特休:班表上的 V
       Object.keys(d.schedule || {}).forEach(pid => eachDay(d.schedule[pid], (day, v) => { if (v === 'V' && day >= 1) add(pid, '特休', day); }));
       // 其他假別:Leader 劃的假
-      Object.keys(d.flags || {}).forEach(pid => eachDay(d.flags[pid], (day, f) => { if (f && f.leaveMarked === true) add(pid, String(f.leaveReason || '請假').trim() || '請假', day); }));
+      Object.keys(d.flags || {}).forEach(pid => eachDay(d.flags[pid], (day, f) => {
+        if (!f) return;
+        if (f.leaveMarked === true) add(pid, String(f.leaveReason || '請假').trim() || '請假', day);
+        // 工時加減:Leader 在「臨時調班」頁按「工時」記的(+0.5hr、-0.5hr、提早下班2hr…)
+        if (f.hoursNote && byId[pid]) {
+          const raw = String(f.hoursNote).trim(), val = parseHours(raw), p = people.get(byId[pid].name);
+          const sh = (() => { let v = ''; eachDay((d.schedule || {})[pid], (dd, x) => { if (dd === day) v = x; }); return v; })();
+          p.hours.push({ m, d: day, raw, val, shift: sh });
+          if (/遲到|晚到/.test(raw)) p.late.push({ m, d: day, minutes: val == null ? 0 : Math.round(Math.abs(val) * 60), shift: sh, note: raw });
+        }
+      }));
       // 遲到
       Object.values(node.attendance || {}).forEach(r => {
         if (!r || r.type !== 'late') return;
@@ -190,6 +201,15 @@ function start() {
     });
     S.rows = { people: [...people.values()].sort((a, b) => a.order - b.order), have, missing, failed, year };
     render();
+  }
+
+  // 「+0.5hr」→ 0.5;「-1hr」→ -1;「提早下班2hr」「遲到1hr」→ 負的;看不懂的 → null(報表照原文列出,不計入時數)
+  function parseHours(raw) {
+    const m = /([+\-－＋]?)\s*(\d+(?:\.\d+)?)\s*(?:hr|h|小時|時)/i.exec(raw);
+    if (!m) return null;
+    let v = parseFloat(m[2]);
+    const sign = m[1] === '-' || m[1] === '－' ? -1 : (m[1] ? 1 : (/提早|早退|遲到|晚到|少|減/.test(raw) ? -1 : 1));
+    return v * sign;
   }
 
   // ---- 畫面 ----
@@ -215,6 +235,20 @@ function start() {
       const sum = types.map((t, i) => [t, tot[i] + ' 天']);
       return { head, rows, sum, numFrom: 2, empty: '這段期間沒有請假記錄。' };
     }
+    if (S.tab === 'hours') {
+      const f1 = x => (Math.round(x * 10) / 10);
+      const head = ['姓名', '職級', '加時次數', '加時合計(hr)', '減時次數', '減時合計(hr)', '淨時數(hr)', '其他備註(筆)'];
+      const rows = R.people.map(p => {
+        const H = p.hours.slice().sort((a, b) => a.m - b.m || a.d - b.d);
+        const plus = H.filter(x => x.val > 0), minus = H.filter(x => x.val < 0), other = H.filter(x => x.val == null || x.val === 0);
+        const ps = plus.reduce((a, x) => a + x.val, 0), ms = minus.reduce((a, x) => a + x.val, 0);
+        const detail = H.map(x => `<span class="chip${x.val < 0 ? ' late' : ''}">${x.m}/${x.d}${x.shift ? ' ' + esc(x.shift) + ' 班' : ''}</span>${esc(x.raw)}`).join('　');
+        return { key: p.name, cells: [p.name, p.level, plus.length, f1(ps), minus.length, f1(Math.abs(ms)), f1(ps + ms), other.length], any: H.length > 0, detail, plain: H.map(x => `${x.m}/${x.d} ${x.raw}`).join(';') };
+      });
+      const S1 = i => f1(rows.reduce((a, r) => a + r.cells[i], 0));
+      return { head, rows, sum: [['加時', S1(3) + ' hr'], ['減時', S1(5) + ' hr'], ['有記錄的人', rows.filter(r => r.any).length + ' 人']], numFrom: 2,
+               empty: '這段期間沒有工時加減記錄。' };
+    }
     const head = ['姓名', '職級', '遲到次數', '合計(分)', '最長一次(分)'];
     const rows = R.people.map(p => {
       const L = p.late.slice().sort((a, b) => a.m - b.m || a.d - b.d);
@@ -224,7 +258,7 @@ function start() {
     });
     const cnt = rows.reduce((a, r) => a + r.cells[2], 0), mins = rows.reduce((a, r) => a + r.cells[3], 0);
     return { head, rows, sum: [['遲到人數', rows.filter(r => r.any).length + ' 人'], ['遲到次數', cnt + ' 次'], ['合計', mins + ' 分']], numFrom: 2,
-             empty: '這段期間沒有遲到記錄。遲到要由當班 Leader 在「臨時調班」頁,點人員卡上的「遲到」來記。' };
+             empty: '這段期間沒有標明「遲到」的記錄。Leader 記的減時(例如 -0.5hr)在「工時加減」那一頁;要單獨統計遲到,請在「臨時調班」頁點人員卡上的「遲到」來記。' };
   }
 
   function visibleRows(T) {
@@ -268,7 +302,7 @@ function start() {
     const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `${S.tab === 'leave' ? '請假' : '遲到'}統計_${S.sys === 'aide' ? '技助' : '護理師'}_${R.year}年${R.have[0]}-${R.have[R.have.length - 1]}月.csv`;
+    a.download = `${{ leave: '請假', late: '遲到', hours: '工時加減' }[S.tab]}統計_${S.sys === 'aide' ? '技助' : '護理師'}_${R.year}年${R.have[0]}-${R.have[R.have.length - 1]}月.csv`;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
